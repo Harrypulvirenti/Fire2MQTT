@@ -2,6 +2,7 @@ package dev.harrypulvirenti.fire2mqtt.ui
 
 import androidx.compose.runtime.Immutable
 import dev.harrypulvirenti.fire2mqtt.R
+import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
 
 /**
  * The frozen state contract between the setup UI (Compose) and its logic (SetupViewModel).
@@ -50,6 +51,8 @@ data class SetupUiState(
     /** This device's LAN IP, shown in the one-time ADB command. */
     val adbIp: String = "",
     val isServiceRunning: Boolean = false,
+    /** Opt-in current-app detection aids (both off by default). */
+    val detection: DetectionSettings = DetectionSettings(),
     /** False until the off-thread initial load completes; gates the launch splash. */
     val ready: Boolean = false,
 ) {

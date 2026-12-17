@@ -1,5 +1,7 @@
 package dev.harrypulvirenti.fire2mqtt.ui
 
+import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
+import kotlinx.coroutines.flow.flowOf
 import android.app.Application
 import dev.harrypulvirenti.fire2mqtt.R
 import dev.harrypulvirenti.fire2mqtt.data.PermissionChecker
@@ -55,6 +57,7 @@ class SetupViewModelTest {
         app = mockk(relaxed = true)
         repository = mockk(relaxed = true)
         coEvery { repository.load() } returns SETTINGS
+        every { repository.detectionSettings } returns flowOf(DetectionSettings())
         permissionChecker = mockk {
             every { hasWriteSecureSettings() } returns true
             every { enableAll() } returns true

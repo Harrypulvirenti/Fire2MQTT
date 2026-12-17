@@ -83,4 +83,12 @@
     <string name="hint_select">Seleziona</string>
     <string name="hint_back">Indietro</string>
     <string name="hint_footer">Fire TV · sideloaded</string>
+    <string name="card_app_detection">Rilevamento app</string>
+    <string name="detect_confirm_focus">Conferma l\'app corrente con la finestra attiva</string>
+    <string name="detect_confirm_focus_hint">Per dispositivi lenti · Premi SELECT per cambiare</string>
+    <string name="detect_confirm_delay">Ritardo di conferma</string>
+    <string name="detect_periodic_check">Ricontrolla periodicamente l\'app corrente</string>
+    <string name="detect_periodic_check_hint">Corregge cambi persi · Premi SELECT per cambiare</string>
+    <string name="detect_periodic_interval">Intervallo di controllo</string>
+    <string name="detect_stepper_hint">SINISTRA / DESTRA per cambiare</string>
 </resources>

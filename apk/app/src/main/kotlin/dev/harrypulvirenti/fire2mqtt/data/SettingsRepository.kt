@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.koin.core.annotation.Single
@@ -58,6 +59,31 @@ class SettingsRepository(private val context: Context) {
             useTls      = (prefs[KEY_USE_TLS] ?: DEFAULT_USE_TLS).toBoolean(),
         )
     }
+
+    /**
+     * Current-app detection aids (see [DetectionSettings]). Kept apart from [settings] so a
+     * change here doesn't look like a broker change to anything watching that stream.
+     */
+    val detectionSettings: Flow<DetectionSettings> = context.settingsDataStore.data.map { prefs ->
+        DetectionSettings(
+            confirmWithFocus  = prefs[KEY_CONFIRM_FOCUS]?.toBoolean() ?: false,
+            confirmDelayMs    = DetectionSettings.clampDelay(
+                prefs[KEY_CONFIRM_DELAY_MS]?.toLongOrNull() ?: DetectionSettings.DEFAULT_CONFIRM_DELAY_MS),
+            periodicCheck     = prefs[KEY_PERIODIC_CHECK]?.toBoolean() ?: false,
+            periodicIntervalS = DetectionSettings.clampInterval(
+                prefs[KEY_PERIODIC_INTERVAL_S]?.toIntOrNull() ?: DetectionSettings.DEFAULT_PERIODIC_INTERVAL_S),
+        )
+    }.distinctUntilChanged()
+
+    suspend fun setConfirmWithFocus(value: Boolean) = set(KEY_CONFIRM_FOCUS, value.toString())
+
+    suspend fun setConfirmDelayMs(value: Long) =
+        set(KEY_CONFIRM_DELAY_MS, DetectionSettings.clampDelay(value).toString())
+
+    suspend fun setPeriodicCheck(value: Boolean) = set(KEY_PERIODIC_CHECK, value.toString())
+
+    suspend fun setPeriodicIntervalS(value: Int) =
+        set(KEY_PERIODIC_INTERVAL_S, DetectionSettings.clampInterval(value).toString())
 
     /** One-shot snapshot of [settings]. */
     suspend fun load(): MqttSettings = settings.first()
@@ -112,6 +138,11 @@ class SettingsRepository(private val context: Context) {
         private val KEY_DEVICE_ID    = stringPreferencesKey("device_id")
         private val KEY_TOPIC_PREFIX = stringPreferencesKey("topic_prefix")
         private val KEY_USE_TLS      = stringPreferencesKey("use_tls")
+
+        private val KEY_CONFIRM_FOCUS       = stringPreferencesKey("detect_confirm_focus")
+        private val KEY_CONFIRM_DELAY_MS    = stringPreferencesKey("detect_confirm_delay_ms")
+        private val KEY_PERIODIC_CHECK      = stringPreferencesKey("detect_periodic_check")
+        private val KEY_PERIODIC_INTERVAL_S = stringPreferencesKey("detect_periodic_interval_s")
 
         private const val DEFAULT_HOST         = ""
         private const val DEFAULT_PORT         = 1883

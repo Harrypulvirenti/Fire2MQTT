@@ -502,6 +502,24 @@ fun PortField(value: Int, onValueChange: (Int) -> Unit, modifier: Modifier = Mod
 
 @Composable
 fun TlsToggle(checked: Boolean, onCheckedChange: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+    ToggleRow(
+        label = stringResource(R.string.field_use_tls),
+        hint = stringResource(R.string.field_use_tls_hint),
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = modifier,
+    )
+}
+
+/** A labelled ON/OFF row: SELECT flips it. Shared by the TLS and detection toggles. */
+@Composable
+fun ToggleRow(
+    label: String,
+    hint: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val c = Fire2MqttTheme.colors
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -524,11 +542,9 @@ fun TlsToggle(checked: Boolean, onCheckedChange: (Boolean) -> Unit, modifier: Mo
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(stringResource(R.string.field_use_tls), color = c.text,
-                style = Fire2MqttTheme.type.label)
+            Text(label, color = c.text, style = Fire2MqttTheme.type.label)
             Spacer(Modifier.height(3.dp))
-            Text(stringResource(R.string.field_use_tls_hint).uppercase(), color = c.text4,
-                style = Fire2MqttTheme.type.hint)
+            Text(hint.uppercase(), color = c.text4, style = Fire2MqttTheme.type.hint)
         }
         Box(
             Modifier
@@ -548,6 +564,59 @@ fun TlsToggle(checked: Boolean, onCheckedChange: (Boolean) -> Unit, modifier: Mo
                 style = Fire2MqttTheme.type.label,
             )
         }
+    }
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * Stepper — LEFT/RIGHT on the remote change the value by one step (no typing).
+ * Greyed out and skipped by focus while [enabled] is false.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+@Composable
+fun StepperRow(
+    label: String,
+    hint: String,
+    value: String,
+    enabled: Boolean,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Fire2MqttTheme.colors
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val focusScale by animateTvFocusScale(focused)
+    val alpha = if (enabled) 1f else .4f
+
+    Row(
+        modifier
+            .fillMaxWidth()
+            .graphicsLayer { this.alpha = alpha }
+            .onPreviewKeyEvent { e ->
+                if (!enabled || e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (e.key) {
+                    Key.DirectionLeft -> { onDecrease(); true }
+                    Key.DirectionRight -> { onIncrease(); true }
+                    else -> false
+                }
+            }
+            .tvFocus(focused, { focusScale }, fieldShape, c.surface2, c.line, c.ember,
+                Fire2MqttTheme.focus.ringWidth)
+            .clickable(interaction, indication = null, enabled = enabled) {}
+            .padding(horizontal = 22.dp, vertical = 15.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(label, color = c.text, style = Fire2MqttTheme.type.label)
+            Spacer(Modifier.height(3.dp))
+            Text(hint.uppercase(), color = c.text4, style = Fire2MqttTheme.type.hint)
+        }
+        Text("◀", color = if (focused) c.ember else c.text4, style = Fire2MqttTheme.type.label)
+        Spacer(Modifier.width(14.dp))
+        Text(value, color = c.text, style = Fire2MqttTheme.type.value,
+            textAlign = TextAlign.Center, modifier = Modifier.width(110.dp))
+        Spacer(Modifier.width(14.dp))
+        Text("▶", color = if (focused) c.ember else c.text4, style = Fire2MqttTheme.type.label)
     }
 }
 
