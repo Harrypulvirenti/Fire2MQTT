@@ -90,6 +90,7 @@ CURATED_APPS: dict[str, AppInfo] = {
         friendly_name="Emby",
         category="self_hosted",
         icon_mdi="mdi:television-play",
+        alt_packages=("com.mb.android",),
     ),
     "spotify": AppInfo(
         package="com.spotify.music",
@@ -138,6 +139,18 @@ CURATED_APPS: dict[str, AppInfo] = {
         friendly_name="Dream Player",
         category="self_hosted",
         icon_mdi="mdi:satellite-variant",
+    ),
+    "mediaset_infinity": AppInfo(
+        package="it.mediaset.infinitytv",
+        friendly_name="Mediaset Infinity",
+        category="streaming",
+        icon_mdi="mdi:television-play",
+    ),
+    "raiplay": AppInfo(
+        package="it.rainet.androidtv",
+        friendly_name="RaiPlay",
+        category="streaming",
+        icon_mdi="mdi:television-play",
     ),
 }
 
