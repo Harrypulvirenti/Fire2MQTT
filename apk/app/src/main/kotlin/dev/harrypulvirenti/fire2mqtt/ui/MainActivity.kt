@@ -65,8 +65,6 @@ class MainActivity : ComponentActivity() {
                         onRecheck = vm::refreshPermissions,
                         onConfirmWithFocusChange = vm::updateConfirmWithFocus,
                         onConfirmDelayStep = vm::stepConfirmDelay,
-                        onPeriodicCheckChange = vm::updatePeriodicCheck,
-                        onPeriodicIntervalStep = vm::stepPeriodicInterval,
                     )
                 }
             }

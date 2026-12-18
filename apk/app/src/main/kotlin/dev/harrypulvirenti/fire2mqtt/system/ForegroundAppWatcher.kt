@@ -9,17 +9,15 @@ import dev.harrypulvirenti.fire2mqtt.commands.Fire2MqttAccessibilityService
 import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -28,7 +26,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 
 private val logger = Logger.withTag("Fire2MQTT/ForegroundApp")
 
@@ -57,8 +54,9 @@ data class ForegroundAppEvent(val packageName: String, val appName: String)
  * On Google TV the launcher fires a window event *after* the app it just opened (same second),
  * which would report "Google TV" while YouTube is on screen; such launcher echoes are dropped.
  *
- * Two opt-in aids ([DetectionSettings], both off by default) cover what that misses on slower
- * devices: confirming each change against the focused window, and a periodic re-check.
+ * An opt-in aid ([DetectionSettings.confirmWithFocus], off by default) covers what that misses
+ * on slower devices: each change is confirmed against the focused window after a short delay.
+ * It only runs while the accessibility service is bound; otherwise the original path is used.
  */
 class ForegroundAppWatcher(
     private val context: Context,
@@ -67,7 +65,10 @@ class ForegroundAppWatcher(
     private val detection: Flow<DetectionSettings> = flowOf(DetectionSettings()),
     /** Ticks on window-list changes (a panel or overlay closing sends no app event). */
     private val windowChanges: Flow<Unit> = emptyFlow(),
+    /** Collected only while focus confirmation is on (it registers a broadcast receiver). */
     private val screen: Flow<ScreenState> = emptyFlow(),
+    /** Whether the focused window can be read at all (the accessibility service is bound). */
+    private val focusReadable: () -> Boolean = { Fire2MqttAccessibilityService.instance != null },
     private val focusedAppPackage: () -> String? = ::focusedApplicationPackage,
     /** The screensaver's package, reported while it runs (its window may not be an app window). */
     private val dreamPackage: () -> String? = { null },
@@ -96,118 +97,121 @@ class ForegroundAppWatcher(
         val helperJob = SupervisorJob(coroutineContext[Job])
         val helpers = CoroutineScope(coroutineContext + helperJob)
         val settings = detection.stateIn(helpers)
-        val screenState = screen.stateIn(
-            helpers, SharingStarted.Eagerly, ScreenState(on = true, dreaming = false),
-        )
 
+        // All state below is only touched while holding [lock].
         val lock = Mutex()
         var lastEmitted: String? = null
         var lastAppAtMs: Long? = null
-        var lastEventPkg: String? = null
+        var screenState = ScreenState(on = true, dreaming = false)
+        var pendingEvent: String? = null  // the package event a scheduled confirm is checking
         var confirmJob: Job? = null
 
         suspend fun publish(pkg: String) {
+            // Only an app *taking* focus opens the launcher flicker window; repeat events from
+            // inside the same app mustn't swallow a real HOME press that follows them.
+            if (pkg !in LAUNCHER_PACKAGES && pkg != lastEmitted) lastAppAtMs = nowMs()
             lastEmitted = pkg
             send(pkg)
         }
 
         // Original behaviour: trust each event, dropping launcher echoes inside the flicker window.
         suspend fun handleEvent(pkg: String) {
-            val now = nowMs()
             if (pkg in LAUNCHER_PACKAGES) {
-                val sinceApp = lastAppAtMs?.let { now - it }
+                val sinceApp = lastAppAtMs?.let { nowMs() - it }
                 if (sinceApp != null && sinceApp < LAUNCHER_FLICKER_WINDOW_MS) {
                     logger.d { "Ignoring launcher event $pkg ${sinceApp}ms after an app took focus" }
                     return
                 }
-            } else if (pkg != lastEmitted) {
-                // Only an app *taking* focus opens the window; repeat events from inside the
-                // same app mustn't swallow a real HOME press that follows them.
-                lastAppAtMs = now
             }
             publish(pkg)
         }
 
+        fun cancelConfirm() {
+            confirmJob?.cancel()
+            confirmJob = null
+            pendingEvent = null
+        }
+
         // What is really on screen: the screensaver while it runs, else the focused app window.
-        // Null focus (service not bound, usage-stats fallback) falls back to the last event.
         suspend fun confirm() {
-            val truth = if (screenState.value.dreaming) {
-                runCatching { dreamPackage() }.getOrNull() ?: lastEventPkg
-            } else {
-                when (val focused = runCatching { focusedAppPackage() }.getOrNull()) {
-                    null -> lastEventPkg
-                    OWN_PACKAGE -> null  // our own setup screen; keep the last report
-                    else -> focused
-                }
-            } ?: return
+            val event = pendingEvent
+            pendingEvent = null
+            // The option may have been turned off, or the screen turned off, since this was
+            // scheduled; waking up schedules a fresh check.
+            if (!settings.value.confirmWithFocus || !screenState.on) return
+            val dreaming = screenState.dreaming
+            val truth = runCatching { if (dreaming) dreamPackage() else focusedAppPackage() }.getOrNull()
+            when (truth) {
+                // Can't tell. A real package event gets the original handling; a window or
+                // screen change alone keeps the last confirmed app, so a stale event can't return.
+                null -> { if (event != null) handleEvent(event); return }
+                OWN_PACKAGE -> return  // our own setup screen; keep the last report
+            }
             val changes = truth != lastEmitted
-            if (truth != lastEventPkg) {
-                logger.i { "Confirm: last event was $lastEventPkg but $truth is on screen" }
-                val source = if (screenState.value.dreaming) "screensaver" else "focus"
-                recordCorrection(
-                    "confirm: event=$lastEventPkg $source=$truth " +
-                        if (changes) "-> reported $truth (was $lastEmitted)" else "-> kept $lastEmitted"
-                )
+            val what = if (dreaming) "screensaver" else "focus"
+            val outcome = if (changes) "-> reported $truth (was $lastEmitted)" else "-> kept $lastEmitted"
+            if (event != null && event != truth) {
+                logger.i { "Confirm: last event was $event but $truth is on screen" }
+                recordCorrection("confirm: event=$event $what=$truth $outcome")
+            } else if (event == null && changes) {
+                logger.i { "Confirm: window change, $truth is on screen" }
+                recordCorrection("confirm: window change $what=$truth $outcome")
             }
             if (changes) publish(truth)
         }
 
         // Debounced: a burst of events leads to one check once things settle. Called under lock.
+        // A newer event, the option turning off or the screen changing cancels a pending check.
         fun scheduleConfirm() {
             confirmJob?.cancel()
             val delayMs = settings.value.confirmDelayMs
             confirmJob = helpers.launch {
                 delay(delayMs)
-                withContext(NonCancellable) { lock.withLock { confirm() } }
+                lock.withLock {
+                    ensureActive()  // cancelled while waiting for the lock
+                    confirm()
+                }
             }
         }
 
-        suspend fun periodicCheck() {
-            val focused = runCatching { focusedAppPackage() }.getOrNull() ?: return
-            if (focused == OWN_PACKAGE || focused == lastEmitted) return
-            logger.i { "Periodic check: reported $lastEmitted but $focused has focus; correcting" }
-            recordCorrection("periodic: reported=$lastEmitted focus=$focused -> reported $focused")
-            publish(focused)
-        }
-
-        // Settings at start and on every change, so the log shows what was active when.
+        // Focus confirmation's helpers exist only while it's on, so with it off nothing is
+        // logged and no screen receiver is registered.
         helpers.launch {
-            settings.collect { s ->
-                recordCorrection(
-                    "settings: confirm=${if (s.confirmWithFocus) "on" else "off"} (${s.confirmDelayMs} ms), " +
-                        "periodic=${if (s.periodicCheck) "on" else "off"} (${s.periodicIntervalS} s)"
-                )
-            }
-        }
-        helpers.launch {
-            windowChanges.collect {
-                lock.withLock { if (settings.value.confirmWithFocus) scheduleConfirm() }
-            }
-        }
-        // Waking from the screensaver may bring no app event, so re-confirm on screen changes.
-        helpers.launch {
-            screenState.drop(1).collect {
-                lock.withLock { if (settings.value.confirmWithFocus) scheduleConfirm() }
-            }
-        }
-        helpers.launch {
-            combine(settings, screenState) { s, sc ->
-                if (s.periodicCheck && sc.on && !sc.dreaming) s.periodicIntervalS else 0
-            }
-                .distinctUntilChanged()
-                .collectLatest { intervalS ->
-                    if (intervalS <= 0) return@collectLatest
-                    while (true) {
-                        delay(intervalS * 1_000L)
-                        lock.withLock { periodicCheck() }
+            settings.collectLatest { s ->
+                if (!s.confirmWithFocus) {
+                    lock.withLock { cancelConfirm() }
+                    return@collectLatest
+                }
+                recordCorrection("settings: confirm=on (${s.confirmDelayMs} ms)")
+                coroutineScope {
+                    launch {
+                        windowChanges.collect {
+                            lock.withLock { if (focusReadable()) scheduleConfirm() }
+                        }
+                    }
+                    // Waking from the screensaver may bring no app event, so re-confirm on
+                    // screen changes (not on the first value, which is the state at start).
+                    var first = true
+                    screen.collect { state ->
+                        lock.withLock {
+                            screenState = state
+                            if (first) first = false
+                            else if (!state.on) cancelConfirm()
+                            else if (focusReadable()) scheduleConfirm()
+                        }
                     }
                 }
+            }
         }
 
         source.collect { pkg ->
             lock.withLock {
-                lastEventPkg = pkg
-                if (settings.value.confirmWithFocus) scheduleConfirm() else handleEvent(pkg)
+                if (settings.value.confirmWithFocus && focusReadable()) {
+                    pendingEvent = pkg
+                    scheduleConfirm()
+                } else {
+                    handleEvent(pkg)
+                }
             }
         }
 

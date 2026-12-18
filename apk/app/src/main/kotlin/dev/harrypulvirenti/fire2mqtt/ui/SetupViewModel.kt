@@ -139,35 +139,21 @@ class SetupViewModel(
         _state.value = _state.value.copy(topicPrefix = value)
     }
 
-    // Current-app detection aids. Values are clamped here and in the repository; the
+    // Current-app detection aid. Values are clamped here and in the repository; the
     // watcher picks changes up from the DataStore flow straight away.
 
     private fun updateDetection(change: (DetectionSettings) -> DetectionSettings) {
         val next = change(_state.value.detection).let {
-            it.copy(
-                confirmDelayMs = DetectionSettings.clampDelay(it.confirmDelayMs),
-                periodicIntervalS = DetectionSettings.clampInterval(it.periodicIntervalS),
-            )
+            it.copy(confirmDelayMs = DetectionSettings.clampDelay(it.confirmDelayMs))
         }
         _state.value = _state.value.copy(detection = next)
-        viewModelScope.launch {
-            repository.setConfirmWithFocus(next.confirmWithFocus)
-            repository.setConfirmDelayMs(next.confirmDelayMs)
-            repository.setPeriodicCheck(next.periodicCheck)
-            repository.setPeriodicIntervalS(next.periodicIntervalS)
-        }
+        viewModelScope.launch { repository.setDetection(next) }
     }
 
     fun updateConfirmWithFocus(value: Boolean) = updateDetection { it.copy(confirmWithFocus = value) }
 
     fun stepConfirmDelay(steps: Int) = updateDetection {
         it.copy(confirmDelayMs = it.confirmDelayMs + steps * DetectionSettings.CONFIRM_DELAY_STEP_MS)
-    }
-
-    fun updatePeriodicCheck(value: Boolean) = updateDetection { it.copy(periodicCheck = value) }
-
-    fun stepPeriodicInterval(steps: Int) = updateDetection {
-        it.copy(periodicIntervalS = it.periodicIntervalS + steps * DetectionSettings.PERIODIC_INTERVAL_STEP_S)
     }
 
     fun updateUseTls(value: Boolean) {

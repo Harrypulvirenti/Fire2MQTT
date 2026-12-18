@@ -65,8 +65,6 @@ fun SetupDashboard(
     onRecheck: () -> Unit = {},
     onConfirmWithFocusChange: (Boolean) -> Unit = {},
     onConfirmDelayStep: (Int) -> Unit = {},
-    onPeriodicCheckChange: (Boolean) -> Unit = {},
-    onPeriodicIntervalStep: (Int) -> Unit = {},
 ) {
     val c = Fire2MqttTheme.colors
     val hostFocus = remember { FocusRequester() }
@@ -147,20 +145,6 @@ fun SetupDashboard(
                                 enabled = d.confirmWithFocus,
                                 onDecrease = { onConfirmDelayStep(-1) },
                                 onIncrease = { onConfirmDelayStep(1) },
-                            )
-                            ToggleRow(
-                                label = stringResource(R.string.detect_periodic_check),
-                                hint = stringResource(R.string.detect_periodic_check_hint),
-                                checked = d.periodicCheck,
-                                onCheckedChange = onPeriodicCheckChange,
-                            )
-                            StepperRow(
-                                label = stringResource(R.string.detect_periodic_interval),
-                                hint = stringResource(R.string.detect_stepper_hint),
-                                value = stringResource(R.string.detect_value_s, d.periodicIntervalS),
-                                enabled = d.periodicCheck,
-                                onDecrease = { onPeriodicIntervalStep(-1) },
-                                onIncrease = { onPeriodicIntervalStep(1) },
                             )
                         }
                     }

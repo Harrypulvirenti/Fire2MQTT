@@ -61,7 +61,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
-     * Current-app detection aids (see [DetectionSettings]). Kept apart from [settings] so a
+     * Current-app detection aid (see [DetectionSettings]). Kept apart from [settings] so a
      * change here doesn't look like a broker change to anything watching that stream.
      */
     val detectionSettings: Flow<DetectionSettings> = context.settingsDataStore.data.map { prefs ->
@@ -69,21 +69,16 @@ class SettingsRepository(private val context: Context) {
             confirmWithFocus  = prefs[KEY_CONFIRM_FOCUS]?.toBoolean() ?: false,
             confirmDelayMs    = DetectionSettings.clampDelay(
                 prefs[KEY_CONFIRM_DELAY_MS]?.toLongOrNull() ?: DetectionSettings.DEFAULT_CONFIRM_DELAY_MS),
-            periodicCheck     = prefs[KEY_PERIODIC_CHECK]?.toBoolean() ?: false,
-            periodicIntervalS = DetectionSettings.clampInterval(
-                prefs[KEY_PERIODIC_INTERVAL_S]?.toIntOrNull() ?: DetectionSettings.DEFAULT_PERIODIC_INTERVAL_S),
         )
     }.distinctUntilChanged()
 
-    suspend fun setConfirmWithFocus(value: Boolean) = set(KEY_CONFIRM_FOCUS, value.toString())
-
-    suspend fun setConfirmDelayMs(value: Long) =
-        set(KEY_CONFIRM_DELAY_MS, DetectionSettings.clampDelay(value).toString())
-
-    suspend fun setPeriodicCheck(value: Boolean) = set(KEY_PERIODIC_CHECK, value.toString())
-
-    suspend fun setPeriodicIntervalS(value: Int) =
-        set(KEY_PERIODIC_INTERVAL_S, DetectionSettings.clampInterval(value).toString())
+    /** Saves both detection values in one edit, so the watcher never sees half a change. */
+    suspend fun setDetection(value: DetectionSettings) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_CONFIRM_FOCUS] = value.confirmWithFocus.toString()
+            prefs[KEY_CONFIRM_DELAY_MS] = DetectionSettings.clampDelay(value.confirmDelayMs).toString()
+        }
+    }
 
     /** One-shot snapshot of [settings]. */
     suspend fun load(): MqttSettings = settings.first()
@@ -139,10 +134,8 @@ class SettingsRepository(private val context: Context) {
         private val KEY_TOPIC_PREFIX = stringPreferencesKey("topic_prefix")
         private val KEY_USE_TLS      = stringPreferencesKey("use_tls")
 
-        private val KEY_CONFIRM_FOCUS       = stringPreferencesKey("detect_confirm_focus")
-        private val KEY_CONFIRM_DELAY_MS    = stringPreferencesKey("detect_confirm_delay_ms")
-        private val KEY_PERIODIC_CHECK      = stringPreferencesKey("detect_periodic_check")
-        private val KEY_PERIODIC_INTERVAL_S = stringPreferencesKey("detect_periodic_interval_s")
+        private val KEY_CONFIRM_FOCUS    = stringPreferencesKey("detect_confirm_focus")
+        private val KEY_CONFIRM_DELAY_MS = stringPreferencesKey("detect_confirm_delay_ms")
 
         private const val DEFAULT_HOST         = ""
         private const val DEFAULT_PORT         = 1883

@@ -51,7 +51,7 @@ data class SetupUiState(
     /** This device's LAN IP, shown in the one-time ADB command. */
     val adbIp: String = "",
     val isServiceRunning: Boolean = false,
-    /** Opt-in current-app detection aids (both off by default). */
+    /** Opt-in current-app detection aid (off by default). */
     val detection: DetectionSettings = DetectionSettings(),
     /** False until the off-thread initial load completes; gates the launch splash. */
     val ready: Boolean = false,

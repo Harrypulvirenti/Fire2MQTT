@@ -87,8 +87,5 @@
     <string name="detect_confirm_focus">Conferma l\'app corrente con la finestra attiva</string>
     <string name="detect_confirm_focus_hint">Per dispositivi lenti · Premi SELECT per cambiare</string>
     <string name="detect_confirm_delay">Ritardo di conferma</string>
-    <string name="detect_periodic_check">Ricontrolla periodicamente l\'app corrente</string>
-    <string name="detect_periodic_check_hint">Corregge cambi persi · Premi SELECT per cambiare</string>
-    <string name="detect_periodic_interval">Intervallo di controllo</string>
     <string name="detect_stepper_hint">SINISTRA / DESTRA per cambiare</string>
 </resources>

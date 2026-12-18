@@ -9,7 +9,6 @@ import io.mockk.unmockkAll
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -21,7 +20,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 
-/** The opt-in detection aids: focus confirmation and the periodic re-check. */
+/** The opt-in detection aid: confirming the current app against the focused window. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ForegroundAppDetectionTest {
 
@@ -50,6 +49,8 @@ class ForegroundAppDetectionTest {
         val events: MutableSharedFlow<String> = MutableSharedFlow(extraBufferCapacity = 16),
         val windows: MutableSharedFlow<Unit> = MutableSharedFlow(extraBufferCapacity = 16),
         val screen: MutableStateFlow<ScreenState> = MutableStateFlow(ScreenState(on = true, dreaming = false)),
+        val settings: MutableStateFlow<DetectionSettings> = MutableStateFlow(DetectionSettings()),
+        var focusReadable: Boolean = true,
         var focused: String? = null,
         var focusChecks: Int = 0,
         val out: MutableList<String> = mutableListOf(),
@@ -58,13 +59,15 @@ class ForegroundAppDetectionTest {
 
     private fun TestScope.start(settings: DetectionSettings, dreamPkg: String? = null): Rig {
         val rig = Rig()
+        rig.settings.value = settings
         val watcher = ForegroundAppWatcher(
             context,
             source = rig.events,
             nowMs = { testScheduler.currentTime },
-            detection = flowOf(settings),
+            detection = rig.settings,
             windowChanges = rig.windows,
             screen = rig.screen,
+            focusReadable = { rig.focusReadable },
             focusedAppPackage = { rig.focusChecks++; rig.focused },
             dreamPackage = { dreamPkg },
             recordCorrection = { rig.log += it },
@@ -77,12 +80,11 @@ class ForegroundAppDetectionTest {
     }
 
     private val confirmOn = DetectionSettings(confirmWithFocus = true)
-    private val periodicOn = DetectionSettings(periodicCheck = true)
 
     // ── Both off: the original behaviour ─────────────────────────────────────
 
     @Test
-    fun `with both aids off, focus is never consulted and events are reported as before`() = runTest {
+    fun `with the aid off, focus is never consulted and events are reported as before`() = runTest {
         val rig = start(DetectionSettings())
         rig.focused = settingsApp  // would change the answer if it were read
 
@@ -91,6 +93,40 @@ class ForegroundAppDetectionTest {
         advanceTimeBy(2_000); rig.events.emit(launcher)  // late: reported as before
         rig.windows.emit(Unit)
         advanceTimeBy(120_000); runCurrent()
+
+        assertEquals(listOf(youtube, launcher), rig.out)
+        assertEquals(0, rig.focusChecks)
+    }
+
+    @Test
+    fun `with the aid off, nothing is logged and the screen is not watched`() = runTest {
+        val rig = start(DetectionSettings())
+        rig.events.emit(youtube)
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(emptyList<String>(), rig.log)
+        assertEquals(0, rig.screen.subscriptionCount.value)
+    }
+
+    @Test
+    fun `turning the aid on and off starts and stops watching the screen`() = runTest {
+        val rig = start(DetectionSettings())
+        rig.settings.value = confirmOn; runCurrent()
+        assertEquals(1, rig.screen.subscriptionCount.value)
+        rig.settings.value = DetectionSettings(); runCurrent()
+        assertEquals(0, rig.screen.subscriptionCount.value)
+    }
+
+    @Test
+    fun `with the accessibility service unbound the original path is used`() = runTest {
+        val rig = start(confirmOn)
+        rig.focusReadable = false  // Fire OS 6.7: usage stats feed the events, focus can't be read
+
+        rig.events.emit(youtube)
+        advanceTimeBy(300); rig.events.emit(launcher)  // echo inside 1 s: dropped as before
+        advanceTimeBy(2_000); rig.events.emit(launcher)  // late: reported as before
+        rig.windows.emit(Unit)
+        advanceTimeBy(5_000); runCurrent()
 
         assertEquals(listOf(youtube, launcher), rig.out)
         assertEquals(0, rig.focusChecks)
@@ -166,7 +202,7 @@ class ForegroundAppDetectionTest {
 
         assertEquals(listOf(settingsApp, launcher), rig.out)
         assertEquals(
-            listOf("confirm: event=$settingsApp focus=$launcher -> reported $launcher (was $settingsApp)"),
+            listOf("confirm: window change focus=$launcher -> reported $launcher (was $settingsApp)"),
             rig.log.filterNot { it.startsWith("settings:") },
         )
     }
@@ -184,7 +220,7 @@ class ForegroundAppDetectionTest {
     }
 
     @Test
-    fun `unknown focus falls back to the event package`() = runTest {
+    fun `unknown focus gives a package event the original handling`() = runTest {
         val rig = start(confirmOn)
         rig.focused = null
         rig.events.emit(youtube)
@@ -238,68 +274,65 @@ class ForegroundAppDetectionTest {
         assertEquals(listOf(dream, launcher), rig.out)
     }
 
-    // ── Periodic re-check ───────────────────────────────────────────────────
+    @Test
+    fun `unknown focus on a window change keeps the last confirmed app`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = app
+        rig.events.emit(app)
+        advanceTimeBy(1_400); rig.events.emit(launcher)  // late echo, overruled by focus
+        advanceTimeBy(1_000); runCurrent()
+
+        rig.focused = null  // focus briefly unreadable: the stale launcher event must not return
+        rig.windows.emit(Unit)
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(app), rig.out)
+    }
 
     @Test
-    fun `periodic check corrects a stuck report at the interval`() = runTest {
-        val rig = start(periodicOn)
-        rig.events.emit(youtube)
-        advanceTimeBy(1_000); rig.events.emit(systemUi)  // stuck on System UI
+    fun `a newer event cancels the pending check`() = runTest {
+        val rig = start(confirmOn)
         rig.focused = youtube
-
-        advanceTimeBy(28_000); runCurrent()
-        assertEquals(listOf(youtube, systemUi), rig.out)
-        advanceTimeBy(2_000); runCurrent()
-        assertEquals(listOf(youtube, systemUi, youtube), rig.out)
-        assertEquals(
-            listOf("periodic: reported=$systemUi focus=$youtube -> reported $youtube"),
-            rig.log.filterNot { it.startsWith("settings:") },
-        )
-    }
-
-    @Test
-    fun `the active settings are recorded at start`() = runTest {
-        val rig = start(DetectionSettings(confirmWithFocus = true, periodicCheck = true, periodicIntervalS = 45))
-
-        assertEquals(listOf("settings: confirm=on (500 ms), periodic=on (45 s)"), rig.log)
-    }
-
-    @Test
-    fun `the configured interval is used`() = runTest {
-        val rig = start(periodicOn.copy(periodicIntervalS = 10))
-        rig.events.emit(settingsApp)
-        rig.focused = launcher
-
-        advanceTimeBy(9_999); runCurrent()
-        assertEquals(listOf(settingsApp), rig.out)
+        rig.events.emit(launcher)
+        advanceTimeBy(499); rig.events.emit(youtube)
+        advanceTimeBy(499); runCurrent()
+        assertEquals(0, rig.focusChecks)
         advanceTimeBy(1); runCurrent()
-        assertEquals(listOf(settingsApp, launcher), rig.out)
-    }
-
-    @Test
-    fun `periodic check pauses while the screen is off or dreaming`() = runTest {
-        val rig = start(periodicOn)
-        rig.events.emit(youtube)
-        rig.focused = launcher
-
-        rig.screen.value = ScreenState(on = false, dreaming = false)
-        advanceTimeBy(120_000); runCurrent()
-        rig.screen.value = ScreenState(on = true, dreaming = true)
-        advanceTimeBy(120_000); runCurrent()
 
         assertEquals(listOf(youtube), rig.out)
+        assertEquals(1, rig.focusChecks)
+    }
+
+    @Test
+    fun `turning the aid off cancels a pending check`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = youtube
+        rig.events.emit(youtube)
+        advanceTimeBy(200)
+        rig.settings.value = DetectionSettings()
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(emptyList<String>(), rig.out)
         assertEquals(0, rig.focusChecks)
     }
 
     @Test
-    fun `periodic check does nothing when the report is right`() = runTest {
-        val rig = start(periodicOn)
-        rig.events.emit(youtube)
+    fun `the screen turning off cancels a pending check`() = runTest {
+        val rig = start(confirmOn)
         rig.focused = youtube
+        rig.events.emit(youtube)
+        advanceTimeBy(200)
+        rig.screen.value = ScreenState(on = false, dreaming = false)
+        advanceTimeBy(1_000); runCurrent()
 
-        advanceTimeBy(95_000); runCurrent()
+        assertEquals(emptyList<String>(), rig.out)
+        assertEquals(0, rig.focusChecks)
+    }
 
-        assertEquals(listOf(youtube), rig.out)
-        assertEquals(3, rig.focusChecks)
+    @Test
+    fun `the active settings are recorded when the aid is on`() = runTest {
+        val rig = start(confirmOn.copy(confirmDelayMs = 700))
+
+        assertEquals(listOf("settings: confirm=on (700 ms)"), rig.log)
     }
 }

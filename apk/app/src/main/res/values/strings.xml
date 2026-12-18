@@ -92,10 +92,6 @@
     <string name="detect_confirm_focus">Confirm current app with focused window</string>
     <string name="detect_confirm_focus_hint">For slow devices · SELECT to toggle</string>
     <string name="detect_confirm_delay">Confirm delay</string>
-    <string name="detect_periodic_check">Re-check current app periodically</string>
-    <string name="detect_periodic_check_hint">Corrects missed changes · SELECT to toggle</string>
-    <string name="detect_periodic_interval">Re-check interval</string>
     <string name="detect_stepper_hint">LEFT / RIGHT to change</string>
     <string name="detect_value_ms" translatable="false">%1$d ms</string>
-    <string name="detect_value_s" translatable="false">%1$d s</string>
 </resources>

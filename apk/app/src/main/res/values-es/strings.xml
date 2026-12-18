@@ -87,8 +87,5 @@
     <string name="detect_confirm_focus">Confirmar la app actual con la ventana enfocada</string>
     <string name="detect_confirm_focus_hint">Para dispositivos lentos · SELECT para cambiar</string>
     <string name="detect_confirm_delay">Retardo de confirmación</string>
-    <string name="detect_periodic_check">Volver a comprobar la app periódicamente</string>
-    <string name="detect_periodic_check_hint">Corrige cambios perdidos · SELECT para cambiar</string>
-    <string name="detect_periodic_interval">Intervalo de comprobación</string>
     <string name="detect_stepper_hint">IZQUIERDA / DERECHA para cambiar</string>
 </resources>
