@@ -7,6 +7,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import co.touchlab.kermit.Logger
 import dev.harrypulvirenti.fire2mqtt.commands.Fire2MqttAccessibilityService
 import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -15,6 +16,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -42,6 +44,10 @@ internal val LAUNCHER_PACKAGES = setOf(
 )
 
 internal const val OWN_PACKAGE = "dev.harrypulvirenti.fire2mqtt"
+
+// A pending focus check can be pushed back by new events, but never past this many delays
+// after it was first scheduled, so a steady stream of events can't hold Current App forever.
+internal const val MAX_CONFIRM_POSTPONE_FACTOR = 2L
 
 data class ForegroundAppEvent(val packageName: String, val appName: String)
 
@@ -93,10 +99,20 @@ class ForegroundAppWatcher(
             .onEach { current = it.packageName }
 
     private fun resolvedPackages(): Flow<String> = channelFlow {
-        // Helpers run in their own child scope so they can be stopped when [source] ends.
+        // Helpers run in their own child scope so they can be stopped when [source] ends. A
+        // failing helper is logged and dropped; it must never take Current App down with it.
         val helperJob = SupervisorJob(coroutineContext[Job])
-        val helpers = CoroutineScope(coroutineContext + helperJob)
-        val settings = detection.stateIn(helpers)
+        val helperErrors = CoroutineExceptionHandler { _, e ->
+            logger.e(e) { "Detection helper failed: ${e.message}" }
+        }
+        val helpers = CoroutineScope(coroutineContext + helperJob + helperErrors)
+        // Unreadable settings mean the option's default (off): the original path.
+        val settings = detection
+            .catch { e ->
+                logger.e(e) { "Detection settings unreadable, using defaults: ${e.message}" }
+                emit(DetectionSettings())
+            }
+            .stateIn(helpers)
 
         // All state below is only touched while holding [lock].
         val lock = Mutex()
@@ -104,6 +120,7 @@ class ForegroundAppWatcher(
         var lastAppAtMs: Long? = null
         var screenState = ScreenState(on = true, dreaming = false)
         var pendingEvent: String? = null  // the package event a scheduled confirm is checking
+        var pendingSinceMs: Long? = null  // when the pending check was first scheduled
         var confirmJob: Job? = null
 
         suspend fun publish(pkg: String) {
@@ -130,16 +147,21 @@ class ForegroundAppWatcher(
             confirmJob?.cancel()
             confirmJob = null
             pendingEvent = null
+            pendingSinceMs = null
         }
 
         // What is really on screen: the screensaver while it runs, else the focused app window.
         suspend fun confirm() {
             val event = pendingEvent
             pendingEvent = null
+            pendingSinceMs = null
             // The option may have been turned off, or the screen turned off, since this was
             // scheduled; waking up schedules a fresh check.
             if (!settings.value.confirmWithFocus || !screenState.on) return
-            val dreaming = screenState.dreaming
+            // A screensaver that was already running when screen tracking started isn't flagged
+            // by ScreenWatcher (no public API reports it), but its own window event is.
+            val dreaming = screenState.dreaming ||
+                (event != null && event == runCatching { dreamPackage() }.getOrNull())
             val truth = runCatching { if (dreaming) dreamPackage() else focusedAppPackage() }.getOrNull()
             when (truth) {
                 // Can't tell. A real package event gets the original handling; a window or
@@ -162,11 +184,16 @@ class ForegroundAppWatcher(
 
         // Debounced: a burst of events leads to one check once things settle. Called under lock.
         // A newer event, the option turning off or the screen changing cancels a pending check.
+        // A steady stream of events can postpone the check by at most one more delay.
         fun scheduleConfirm() {
             confirmJob?.cancel()
             val delayMs = settings.value.confirmDelayMs
+            val now = nowMs()
+            val since = pendingSinceMs ?: now.also { pendingSinceMs = it }
+            val waitMs = minOf(delayMs, since + MAX_CONFIRM_POSTPONE_FACTOR * delayMs - now)
+                .coerceAtLeast(0)
             confirmJob = helpers.launch {
-                delay(delayMs)
+                delay(waitMs)
                 lock.withLock {
                     ensureActive()  // cancelled while waiting for the lock
                     confirm()
@@ -174,32 +201,40 @@ class ForegroundAppWatcher(
             }
         }
 
-        // Focus confirmation's helpers exist only while it's on, so with it off nothing is
-        // logged and no screen receiver is registered.
+        // Settings in force, logged only while the option is on (so nothing is written while off).
         helpers.launch {
-            settings.collectLatest { s ->
-                if (!s.confirmWithFocus) {
+            settings.collect { s ->
+                if (s.confirmWithFocus) recordCorrection("settings: confirm=on (${s.confirmDelayMs} ms)")
+            }
+        }
+        // Focus confirmation's helpers exist only while it's on, so with it off no screen
+        // receiver is registered. Keyed on the toggle alone: changing the delay mustn't restart
+        // screen tracking, which would forget a screensaver that is already running.
+        helpers.launch {
+            settings.map { it.confirmWithFocus }.distinctUntilChanged().collectLatest { on ->
+                if (!on) {
                     lock.withLock { cancelConfirm() }
                     return@collectLatest
                 }
-                recordCorrection("settings: confirm=on (${s.confirmDelayMs} ms)")
                 coroutineScope {
                     launch {
-                        windowChanges.collect {
-                            lock.withLock { if (focusReadable()) scheduleConfirm() }
-                        }
+                        windowChanges
+                            .catch { e -> logger.e(e) { "Window changes failed: ${e.message}" } }
+                            .collect { lock.withLock { if (focusReadable()) scheduleConfirm() } }
                     }
                     // Waking from the screensaver may bring no app event, so re-confirm on
                     // screen changes (not on the first value, which is the state at start).
                     var first = true
-                    screen.collect { state ->
-                        lock.withLock {
-                            screenState = state
-                            if (first) first = false
-                            else if (!state.on) cancelConfirm()
-                            else if (focusReadable()) scheduleConfirm()
+                    screen
+                        .catch { e -> logger.e(e) { "Screen state failed: ${e.message}" } }
+                        .collect { state ->
+                            lock.withLock {
+                                screenState = state
+                                if (first) first = false
+                                else if (!state.on) cancelConfirm()
+                                else if (focusReadable()) scheduleConfirm()
+                            }
                         }
-                    }
                 }
             }
         }

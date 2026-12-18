@@ -7,7 +7,9 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.unmockkAll
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -57,16 +59,21 @@ class ForegroundAppDetectionTest {
         val log: MutableList<String> = mutableListOf(),
     )
 
-    private fun TestScope.start(settings: DetectionSettings, dreamPkg: String? = null): Rig {
+    private fun TestScope.start(
+        settings: DetectionSettings,
+        dreamPkg: String? = null,
+        detection: Flow<DetectionSettings>? = null,
+        screen: Flow<ScreenState>? = null,
+    ): Rig {
         val rig = Rig()
         rig.settings.value = settings
         val watcher = ForegroundAppWatcher(
             context,
             source = rig.events,
             nowMs = { testScheduler.currentTime },
-            detection = rig.settings,
+            detection = detection ?: rig.settings,
             windowChanges = rig.windows,
-            screen = rig.screen,
+            screen = screen ?: rig.screen,
             focusReadable = { rig.focusReadable },
             focusedAppPackage = { rig.focusChecks++; rig.focused },
             dreamPackage = { dreamPkg },
@@ -334,5 +341,79 @@ class ForegroundAppDetectionTest {
         val rig = start(confirmOn.copy(confirmDelayMs = 700))
 
         assertEquals(listOf("settings: confirm=on (700 ms)"), rig.log)
+    }
+
+    // ── Robustness (second review) ──────────────────────────────────────────
+
+    @Test
+    fun `unreadable settings fall back to the original path`() = runTest {
+        val rig = start(confirmOn, detection = flow { throw java.io.IOException("datastore") })
+        rig.focused = settingsApp  // would change the answer if it were read
+
+        rig.events.emit(youtube)
+        advanceTimeBy(300); rig.events.emit(launcher)  // echo inside 1 s: dropped as before
+        advanceTimeBy(5_000); runCurrent()
+
+        assertEquals(listOf(youtube), rig.out)
+        assertEquals(0, rig.focusChecks)
+    }
+
+    @Test
+    fun `a failing screen flow doesn't stop detection`() = runTest {
+        val failingScreen = flow<ScreenState> {
+            emit(ScreenState(on = true, dreaming = false))
+            throw IllegalStateException("receiver")
+        }
+        val rig = start(confirmOn, screen = failingScreen)
+        rig.focused = youtube
+
+        rig.events.emit(youtube)
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(youtube), rig.out)
+    }
+
+    @Test
+    fun `a steady stream of window changes can't postpone the check past two delays`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = youtube
+        rig.events.emit(youtube)
+        repeat(20) { advanceTimeBy(300); rig.windows.emit(Unit) }  // every 300 ms, for 6 s
+
+        // First scheduled at 0: the check must run by 1000 ms, not wait for the stream to stop.
+        assertEquals(listOf(youtube), rig.out)
+        assertEquals(true, rig.focusChecks in 1..12)
+    }
+
+    @Test
+    fun `changing the delay keeps a running screensaver known`() = runTest {
+        // Like ScreenWatcher: every new collection starts as "not dreaming" (no API says
+        // otherwise), then follows the broadcasts.
+        val broadcasts = MutableSharedFlow<ScreenState>(extraBufferCapacity = 4)
+        val screenWatcherLike = flow {
+            emit(ScreenState(on = true, dreaming = false))
+            broadcasts.collect { emit(it) }
+        }
+        val rig = start(confirmOn, dreamPkg = dream, screen = screenWatcherLike)
+        broadcasts.emit(ScreenState(on = true, dreaming = true))
+        advanceTimeBy(1_000); runCurrent()
+
+        rig.settings.value = confirmOn.copy(confirmDelayMs = 600)
+        rig.focused = launcher  // the window under the screensaver
+        rig.windows.emit(Unit)
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(dream), rig.out)
+    }
+
+    @Test
+    fun `the screensaver's own event is trusted when the dream wasn't seen starting`() = runTest {
+        val rig = start(confirmOn, dreamPkg = dream)  // screen state says not dreaming
+        rig.focused = launcher  // the window under the screensaver
+
+        rig.events.emit(dream)
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(dream), rig.out)
     }
 }
