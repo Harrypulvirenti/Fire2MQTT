@@ -1,0 +1,9 @@
+# Project settings for Codex (loaded once the clone is trusted). Builders work in their own git
+# worktree: workspace-write with network (Gradle and pip need it); anything outside the workspace
+# goes through an approval reviewed by Codex's built-in auto-review policy.
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+network_access = true
