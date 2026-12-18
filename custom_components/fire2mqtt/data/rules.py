@@ -156,6 +156,20 @@ CURATED_RULES: dict[str, list] = {
         {"paused": {"media_session_state": 2}},
         "idle",
     ],
+
+    # ── Mediaset Infinity / RaiPlay ──────────────────────────────────────
+    # Assumed to follow the standard MediaSession convention. Not yet
+    # verified via dumpsys; requested in issue #74.
+    "it.mediaset.infinitytv": [
+        {"playing": {"media_session_state": 3}},
+        {"paused": {"media_session_state": 2}},
+        "idle",
+    ],
+    "it.rainet.androidtv": [
+        {"playing": {"media_session_state": 3}},
+        {"paused": {"media_session_state": 2}},
+        "idle",
+    ],
 }
 
 # Fallback for any foreground package that isn't in CURATED_RULES (and has no user
