@@ -223,9 +223,6 @@ written to `/sdcard/Android/data/dev.harrypulvirenti.fire2mqtt/files/detection-c
 |---|---|
 | ![App Detection setting, off](docs/images/app-detection-settings-off.png) | ![App Detection setting, on](docs/images/app-detection-settings.png) |
 
----|---|
-| ![App Detection settings, both off](docs/images/app-detection-settings-off.png) | ![App Detection settings, both on](docs/images/app-detection-settings.png) |
-
 ---
 
 ## Keeping the APK up to date

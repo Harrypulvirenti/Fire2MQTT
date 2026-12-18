@@ -6,7 +6,10 @@ import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.unmockkAll
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
@@ -56,6 +59,8 @@ class ForegroundAppDetectionTest {
         var focused: String? = null,
         var dreamFocused: Boolean = false,
         var focusChecks: Int = 0,
+        /** While set, focus lookups wait for it, ignoring cancellation like a blocking system call. */
+        var focusGate: CompletableDeferred<Unit>? = null,
         val out: MutableList<String> = mutableListOf(),
         val log: MutableList<String> = mutableListOf(),
     )
@@ -76,7 +81,13 @@ class ForegroundAppDetectionTest {
             windowChanges = rig.windows,
             screen = screen ?: rig.screen,
             focusReadable = { rig.focusReadable },
-            focusedAppPackage = { rig.focusChecks++; rig.focused },
+            focusedAppPackage = {
+                // Reads focus when it starts, then may be slow to return, like the real lookup.
+                rig.focusChecks++
+                val seen = rig.focused
+                rig.focusGate?.let { withContext(NonCancellable) { it.await() } }
+                seen
+            },
             dreamPackage = { dreamPkg },
             packageHasFocus = { rig.dreamFocused },
             recordCorrection = { rig.log += it },
@@ -494,5 +505,91 @@ class ForegroundAppDetectionTest {
         repeat(10) { rig.windows.emit(Unit); advanceTimeBy(200) }  // 2 s of changes
 
         assertEquals(listOf(youtube, launcher), rig.out)  // seen during the stream, not after
+    }
+
+    // ── Second maintainer review ────────────────────────────────────────────
+
+    private val screenOff = ScreenState(on = false, dreaming = false)
+
+    @Test
+    fun `turning the option off during a slow focus lookup publishes nothing`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = youtube
+        rig.focusGate = CompletableDeferred()
+        rig.events.emit(youtube)
+        advanceTimeBy(600); runCurrent()  // the check is waiting on the lookup
+        assertEquals(1, rig.focusChecks)
+
+        rig.settings.value = DetectionSettings()
+        rig.focusGate!!.complete(Unit)
+        advanceTimeBy(2_000); runCurrent()
+
+        assertEquals(emptyList<String>(), rig.out)
+    }
+
+    @Test
+    fun `the screen going off during a slow focus lookup publishes nothing`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = youtube
+        rig.focusGate = CompletableDeferred()
+        rig.events.emit(youtube)
+        advanceTimeBy(600); runCurrent()
+        assertEquals(1, rig.focusChecks)
+
+        rig.screen.value = screenOff
+        runCurrent()
+        rig.focusGate!!.complete(Unit)
+        advanceTimeBy(2_000); runCurrent()
+
+        assertEquals(emptyList<String>(), rig.out)
+    }
+
+    @Test
+    fun `a newer event during a slow focus lookup stops it from publishing`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = youtube
+        rig.events.emit(youtube)
+        advanceTimeBy(1_000); runCurrent()
+
+        rig.focused = settingsApp
+        rig.focusGate = CompletableDeferred()
+        rig.events.emit(settingsApp)
+        advanceTimeBy(600); runCurrent()  // the lookup has seen Settings and is slow to return
+
+        rig.focused = youtube  // back to YouTube before the lookup returns
+        rig.events.emit(youtube)
+        runCurrent()
+        rig.focusGate!!.complete(Unit)
+        rig.focusGate = null
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(youtube), rig.out)  // the superseded result was never published
+    }
+
+    @Test
+    fun `a launcher echo with unreadable focus is filtered as before`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = null  // focus can't be read when the check runs
+
+        rig.events.emit(youtube)
+        advanceTimeBy(300); rig.events.emit(launcher)  // the echo
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(youtube), rig.out)
+    }
+
+    @Test
+    fun `nothing is scheduled while the screen is off`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = settingsApp  // would change the answer if it were read
+        rig.screen.value = screenOff
+        runCurrent()
+
+        rig.events.emit(youtube)
+        rig.windows.emit(Unit)
+        advanceTimeBy(2_000); runCurrent()
+
+        assertEquals(listOf(youtube), rig.out)  // original handling
+        assertEquals(0, rig.focusChecks)
     }
 }

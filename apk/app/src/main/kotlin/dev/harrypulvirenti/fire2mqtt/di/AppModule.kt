@@ -14,6 +14,7 @@ import dev.harrypulvirenti.fire2mqtt.system.UsageStatsForegroundSource
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.withContext
 import org.koin.core.annotation.ComponentScan
 import org.koin.core.annotation.Factory
 import org.koin.core.annotation.Module
@@ -47,7 +48,9 @@ class AppModule {
             windowChanges = Fire2MqttAccessibilityService.windowChanges,
             screen = ScreenWatcher(context).screenStateFlow(),
             dreamPackage = { ForegroundAppWatcher.screensaverPackage(context) },
-            packageHasFocus = ForegroundAppWatcher::packageHasFocusedWindow,
+            packageHasFocus = { pkg ->
+                withContext(Dispatchers.Default) { ForegroundAppWatcher.packageHasFocusedWindow(pkg) }
+            },
             recordCorrection = correctionLog(context)::append,
         )
 
