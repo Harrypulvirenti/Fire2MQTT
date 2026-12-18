@@ -2,6 +2,8 @@
 
 Guidance for working in this repo. Read this before answering codebase questions or making changes.
 
+The rulebook for **every agent** working here — the session that plans and coordinates and the agents that build. [`AGENTS.md`](AGENTS.md) is the brief for an agent building one issue; it points back here. A machine may add its own `CLAUDE.local.md` (git-ignored); it adds to these rules, never relaxes them.
+
 ## What this is
 
 Fire2MQTT gives Home Assistant real-time Fire TV state via MQTT. Two halves talk over a fixed MQTT contract:
@@ -77,6 +79,18 @@ The contract is defined in **three places that must stay in sync**:
 **Never push directly to `main`.** Always commit to a branch and open a PR, even for small changes — no exceptions unless the user explicitly says to push to main for that specific change. This includes release version-bump commits: cut a `release/vX.Y.Z` branch, PR it, and only merge with explicit go-ahead.
 
 When merging a release PR, hand-write the GitHub release notes to reflect what actually changed (features, fixes) instead of relying on `--generate-notes`/the default "What's Changed" list — that only picks up merged PR titles, so it silently drops anything that isn't its own PR title.
+
+## Working an issue
+
+One issue, one branch, one **git worktree** (`wt switch --create <branch>` with [worktrunk](https://worktrunk.dev); `.config/wt.toml` copies what `.worktreeinclude` lists and builds `.venv` when `uv` is installed). Never work two tasks in one folder, and never build on the main checkout.
+
+- **The issue is the spec** once it says what to build. A report with no repro, or a feature whose shape is undecided, is clarified first — not guessed.
+- **Plan first**, opening with _Open questions_, then build to the plan. Unclear mid-build: stop and ask, never guess a Fire OS behaviour or a contract change.
+- **Reviewed twice before a PR**: the builder's own _Self-review_ (AGENTS.md), then a **fresh reviewer** that had no part in the plan or the build reads the whole diff, reruns the suites and reports. Fixes go back to the builder in one batch.
+- **Push once**, when the change is done and tested; push again only for a red check, a rebase or a review comment, bundled.
+- **PR body** opens with _Before merging_ — three lists, each stated even when empty: **To test by hand** (only what needs a person or real Fire TV hardware, each with why), **To decide** (the maintainer's calls), **Deferred** (each one already an issue, linked). All empty: `Nothing to check — tests green locally.` Then what changed and why, and `Closes #<n>`.
+- **Agents never merge**, comment on issues or cut releases; those are the maintainer's.
+- **Public repo**: no secrets, local paths, device identifiers or personal data in commits, PRs, issues or tracked files.
 
 ## Using the knowledge graph (graphify)
 

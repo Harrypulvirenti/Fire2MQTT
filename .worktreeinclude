@@ -1,0 +1,4 @@
+# Git-ignored files a new worktree gets copied from the main checkout (worktrunk, see
+# .config/wt.toml; Claude Code's own worktrees read this file too). Only what a task cannot run
+# without — never build output or caches.
+apk/local.properties

@@ -1,0 +1,12 @@
+# worktrunk (`wt`) project config — one git worktree per parallel task, next to the repo as
+# `../Fire2MQTT.<branch>`. Project hooks run only after a one-time approval per machine
+# (`wt config approvals add`).
+
+# The git-ignored files a new worktree cannot work without, copied from the main checkout:
+# only what `.worktreeinclude` lists (or a per-project `include` in your own worktrunk config).
+[[pre-start]]
+copy = "wt step copy-ignored --require-include"
+
+# The HA test environment (Python 3.13, like CI). Needs `uv`; without it, say so and go on.
+[[pre-start]]
+venv = "if [ -d .venv ]; then exit 0; fi; if command -v uv >/dev/null 2>&1; then uv venv -q -p 3.13 .venv && uv pip install -q -p .venv/bin/python pytest-homeassistant-custom-component; else echo 'wt: uv not found, so no .venv here (brew install uv, or create one by hand)'; fi"
