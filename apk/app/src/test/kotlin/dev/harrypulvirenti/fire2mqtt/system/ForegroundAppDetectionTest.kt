@@ -54,6 +54,7 @@ class ForegroundAppDetectionTest {
         val settings: MutableStateFlow<DetectionSettings> = MutableStateFlow(DetectionSettings()),
         var focusReadable: Boolean = true,
         var focused: String? = null,
+        var dreamFocused: Boolean = false,
         var focusChecks: Int = 0,
         val out: MutableList<String> = mutableListOf(),
         val log: MutableList<String> = mutableListOf(),
@@ -77,6 +78,7 @@ class ForegroundAppDetectionTest {
             focusReadable = { rig.focusReadable },
             focusedAppPackage = { rig.focusChecks++; rig.focused },
             dreamPackage = { dreamPkg },
+            packageHasFocus = { rig.dreamFocused },
             recordCorrection = { rig.log += it },
         )
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
@@ -378,11 +380,14 @@ class ForegroundAppDetectionTest {
         val rig = start(confirmOn)
         rig.focused = youtube
         rig.events.emit(youtube)
-        repeat(20) { advanceTimeBy(300); rig.windows.emit(Unit) }  // every 300 ms, for 6 s
+        repeat(3) { advanceTimeBy(300); rig.windows.emit(Unit) }  // every 300 ms...
+        advanceTimeBy(100); runCurrent()
 
-        // First scheduled at 0: the check must run by 1000 ms, not wait for the stream to stop.
+        // ...yet by 1000 ms (two delays) YouTube is reported, while the stream goes on.
         assertEquals(listOf(youtube), rig.out)
-        assertEquals(true, rig.focusChecks in 1..12)
+        repeat(10) { advanceTimeBy(300); rig.windows.emit(Unit) }
+        runCurrent()
+        assertEquals(listOf(youtube), rig.out)
     }
 
     @Test
@@ -415,5 +420,79 @@ class ForegroundAppDetectionTest {
         advanceTimeBy(1_000); runCurrent()
 
         assertEquals(listOf(dream), rig.out)
+    }
+
+    // ── Third review ────────────────────────────────────────────────────────
+
+    @Test
+    fun `window changes before an app event don't shorten its delay`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = launcher
+        repeat(3) { rig.windows.emit(Unit); advanceTimeBy(300) }  // 0, 300, 600 ms
+
+        rig.events.emit(youtube)  // at 900 ms; YouTube takes focus 300 ms later
+        advanceTimeBy(300); rig.focused = youtube
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(true, youtube in rig.out)
+        assertEquals(youtube, rig.out.last())
+    }
+
+    @Test
+    fun `an event cut short by the wait cap still gets its own check`() = runTest {
+        val rig = start(confirmOn)
+        // Each app takes focus 300 ms after its event; events come every 400 ms.
+        rig.focused = launcher
+        rig.events.emit(app); advanceTimeBy(300); rig.focused = app
+        advanceTimeBy(100); rig.events.emit(settingsApp); advanceTimeBy(300); rig.focused = settingsApp
+        advanceTimeBy(100); rig.events.emit(youtube)  // at 800 ms; the cap runs a check at 1000 ms
+        advanceTimeBy(300); rig.focused = youtube
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(youtube, rig.out.last())
+    }
+
+    @Test
+    fun `a screensaver seen directly stays reported until it ends`() = runTest {
+        val rig = start(confirmOn, dreamPkg = dream)  // screen state never says dreaming
+        rig.focused = launcher  // the window under the screensaver
+        rig.dreamFocused = true
+
+        rig.windows.emit(Unit); advanceTimeBy(1_000); runCurrent()
+        rig.windows.emit(Unit); advanceTimeBy(1_000); runCurrent()
+        assertEquals(listOf(dream), rig.out)
+
+        rig.dreamFocused = false  // woken up
+        rig.windows.emit(Unit); advanceTimeBy(1_000); runCurrent()
+        assertEquals(listOf(dream, launcher), rig.out)
+    }
+
+    @Test
+    fun `a window change just before a pending check gets a check of its own`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = settingsApp
+        rig.events.emit(settingsApp)
+        advanceTimeBy(1_000); runCurrent()
+
+        rig.windows.emit(Unit)  // at 1000 ms: a check is scheduled for 1500 ms
+        advanceTimeBy(450)
+        rig.windows.emit(Unit)  // at 1450 ms the Settings panel closes; focus moves at 1600 ms
+        advanceTimeBy(150); rig.focused = launcher
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(settingsApp, launcher), rig.out)
+    }
+
+    @Test
+    fun `a steady stream of window changes still gets checked every delay`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = youtube
+        rig.events.emit(youtube)
+        advanceTimeBy(1_000); runCurrent()
+
+        rig.focused = launcher
+        repeat(10) { rig.windows.emit(Unit); advanceTimeBy(200) }  // 2 s of changes
+
+        assertEquals(listOf(youtube, launcher), rig.out)  // seen during the stream, not after
     }
 }

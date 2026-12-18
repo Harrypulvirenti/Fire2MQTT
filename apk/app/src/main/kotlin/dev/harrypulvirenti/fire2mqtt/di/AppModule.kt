@@ -47,6 +47,7 @@ class AppModule {
             windowChanges = Fire2MqttAccessibilityService.windowChanges,
             screen = ScreenWatcher(context).screenStateFlow(),
             dreamPackage = { ForegroundAppWatcher.screensaverPackage(context) },
+            packageHasFocus = ForegroundAppWatcher::packageHasFocusedWindow,
             recordCorrection = correctionLog(context)::append,
         )
 
