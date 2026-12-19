@@ -53,6 +53,9 @@ internal const val OWN_PACKAGE = "dev.harrypulvirenti.fire2mqtt"
 // after it was first scheduled, so a steady stream of events can't hold Current App forever.
 internal const val MAX_CONFIRM_POSTPONE_FACTOR = 2L
 
+// Most package events a pending check holds; older ones beyond this get the original handling.
+internal const val MAX_PENDING_EVENTS = 32
+
 // A failing lookup reads as "can't tell"; cancellation still cancels.
 private inline fun <T> orNull(block: () -> T): T? = try {
     block()
@@ -205,12 +208,14 @@ class ForegroundAppWatcher(
             fun finishedHere() { if (confirmJob === self) confirmJob = null }
 
             // What is being checked, read under the lock.
+            var lookupStartedAtMs = 0L
             val (lastEvent, knownDreaming) = lock.withLock {
                 self?.ensureActive()
                 if (!stillOn()) {
                     pendingEvents.clear(); pendingSinceMs = null; finishedHere()
                     return
                 }
+                lookupStartedAtMs = nowMs()
                 pendingEvents.lastOrNull()?.first to screenState.dreaming
             }
 
@@ -235,15 +240,21 @@ class ForegroundAppWatcher(
                 // Something that happened less than a delay ago (the wait was capped by a
                 // stream of events, or a change came in while this check was pending) may not
                 // have settled yet: report what is on screen now, and check again a full delay
-                // after it. Young package events are kept for that later check.
+                // after it. Events that have settled are handled now; young ones are kept for
+                // that later check, so a steady stream can't hold older events back.
                 val now = nowMs()
                 val delayMs = settings.value.confirmDelayMs
+                val checked = mutableListOf<Pair<String, Long>>()
+                while (pendingEvents.isNotEmpty() && now - pendingEvents.first().second >= delayMs) {
+                    checked += pendingEvents.removeFirst()
+                }
                 val lastEventAt = pendingEvents.lastOrNull()?.second
-                val eventYoung = lastEventAt != null && now - lastEventAt < delayMs
+                val eventYoung = lastEventAt != null
                 val changeAt = lastChangeAtMs
                 val changeYoung = changeAt != null && now - changeAt < delayMs
-                val checked = if (eventYoung) emptyList() else pendingEvents.toList()
-                if (!eventYoung) pendingEvents.clear()
+                // A change during a lookup slower than the delay is no longer young, but the
+                // lookup may have read focus before it: check again now.
+                val changedDuringLookup = changeAt != null && changeAt >= lookupStartedAtMs
                 val event = checked.lastOrNull()?.first
                 when (truth) {
                     // Can't tell. Package events get the original handling, replayed in order
@@ -265,11 +276,12 @@ class ForegroundAppWatcher(
                         if (changes) publish(truth, now)
                     }
                 }
-                if (eventYoung || changeYoung) {
+                if (eventYoung || changeYoung || changedDuringLookup) {
                     val settledAt = maxOf(
-                        if (eventYoung) lastEventAt!! else Long.MIN_VALUE,
-                        if (changeYoung) changeAt!! else Long.MIN_VALUE,
-                    ) + delayMs
+                        if (eventYoung) lastEventAt!! + delayMs else Long.MIN_VALUE,
+                        if (changeYoung || changedDuringLookup) changeAt!! + delayMs else Long.MIN_VALUE,
+                        now,
+                    )
                     pendingSinceMs = settledAt - delayMs
                     launchConfirm(settledAt - now)
                 }
@@ -333,8 +345,22 @@ class ForegroundAppWatcher(
                     // window changes before it can't use up the event's delay.
                     if (pendingEvents.isEmpty()) pendingSinceMs = null
                     pendingEvents.addLast(pkg to nowMs())
+                    // A bound on what a check holds: the oldest get the original handling.
+                    while (pendingEvents.size > MAX_PENDING_EVENTS) {
+                        val (old, at) = pendingEvents.removeFirst()
+                        handleEvent(old, at)
+                    }
                     scheduleConfirm(packageEvent = true)
                 } else {
+                    // The confirm path can't take this event (e.g. the accessibility service
+                    // disconnected and UsageStats took over). Events a check still holds go to
+                    // the original handling first, in order, so none of them can later
+                    // overwrite this newer one.
+                    if (pendingEvents.isNotEmpty() || confirmJob != null) {
+                        val held = pendingEvents.toList()
+                        cancelConfirm()
+                        held.forEach { (old, at) -> handleEvent(old, at) }
+                    }
                     handleEvent(pkg)
                 }
             }

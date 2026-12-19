@@ -592,4 +592,66 @@ class ForegroundAppDetectionTest {
         assertEquals(listOf(youtube), rig.out)  // original handling
         assertEquals(0, rig.focusChecks)
     }
+
+    // ── Third maintainer review ─────────────────────────────────────────────
+
+    @Test
+    fun `a window change during a lookup slower than the delay gets a follow-up check`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = youtube
+        rig.events.emit(youtube)
+        advanceTimeBy(1_000); runCurrent()
+
+        rig.focusGate = CompletableDeferred()
+        rig.windows.emit(Unit)  // at 1000 ms: a check at 1500 ms, whose lookup sees YouTube
+        advanceTimeBy(600); runCurrent()
+        rig.focused = launcher
+        rig.windows.emit(Unit)  // at 1600 ms, during the lookup
+        advanceTimeBy(1_000); runCurrent()  // the lookup returns at 2600 ms: over a delay later
+        rig.focusGate!!.complete(Unit)
+        rig.focusGate = null
+        runCurrent()
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(youtube, launcher), rig.out)
+    }
+
+    @Test
+    fun `an event held by a check can't overwrite a newer fallback event`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = null
+        rig.events.emit(youtube)  // held by a check due at 500 ms
+
+        advanceTimeBy(200)
+        rig.focusReadable = false  // the accessibility service disconnected
+        rig.events.emit(settingsApp)  // from UsageStats, the original path
+        advanceTimeBy(1_000); runCurrent()
+
+        assertEquals(listOf(youtube, settingsApp), rig.out)
+    }
+
+    @Test
+    fun `settled events are handled during a steady stream when focus is unreadable`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = null
+        // A new event every 300 ms: the newest is always younger than the delay.
+        val apps = listOf(youtube, app, settingsApp)
+        repeat(9) { rig.events.emit(apps[it % 3]); advanceTimeBy(300) }
+        runCurrent()
+
+        // By now (2.7 s in) the events older than a delay have been handled.
+        assertEquals(true, rig.out.size >= 5, "handled so far: ${rig.out}")
+        assertEquals(apps, rig.out.take(3))
+    }
+
+    @Test
+    fun `a check holds a bounded number of events`() = runTest {
+        val rig = start(confirmOn)
+        rig.focused = null
+        // A burst at one instant, larger than the bound: the oldest get the original handling.
+        repeat(MAX_PENDING_EVENTS + 2) { rig.events.emit(if (it % 2 == 0) youtube else app) }
+        runCurrent()
+
+        assertEquals(listOf(youtube, app), rig.out)
+    }
 }
