@@ -42,6 +42,8 @@ import dev.harrypulvirenti.fire2mqtt.ui.components.PermissionRow
 import dev.harrypulvirenti.fire2mqtt.ui.components.PortField
 import dev.harrypulvirenti.fire2mqtt.ui.components.PrimaryButton
 import dev.harrypulvirenti.fire2mqtt.ui.components.SecondaryButton
+import dev.harrypulvirenti.fire2mqtt.ui.components.StepperRow
+import dev.harrypulvirenti.fire2mqtt.ui.components.ToggleRow
 import dev.harrypulvirenti.fire2mqtt.ui.components.TlsToggle
 import dev.harrypulvirenti.fire2mqtt.ui.components.TopicPreview
 import dev.harrypulvirenti.fire2mqtt.ui.components.TvDesignScale
@@ -61,6 +63,8 @@ fun SetupDashboard(
     onStartService: () -> Unit = {},
     onStopService: () -> Unit = {},
     onRecheck: () -> Unit = {},
+    onConfirmWithFocusChange: (Boolean) -> Unit = {},
+    onConfirmDelayStep: (Int) -> Unit = {},
 ) {
     val c = Fire2MqttTheme.colors
     val hostFocus = remember { FocusRequester() }
@@ -122,6 +126,27 @@ fun SetupDashboard(
                         }
                         Spacer(Modifier.height(12.dp))
                         TopicPreview(state.topicPrefix, state.deviceId)
+                    }
+                    Card {
+                        Eyebrow(stringResource(R.string.card_app_detection))
+                        Spacer(Modifier.height(14.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                            val d = state.detection
+                            ToggleRow(
+                                label = stringResource(R.string.detect_confirm_focus),
+                                hint = stringResource(R.string.detect_confirm_focus_hint),
+                                checked = d.confirmWithFocus,
+                                onCheckedChange = onConfirmWithFocusChange,
+                            )
+                            StepperRow(
+                                label = stringResource(R.string.detect_confirm_delay),
+                                hint = stringResource(R.string.detect_stepper_hint),
+                                value = stringResource(R.string.detect_value_ms, d.confirmDelayMs),
+                                enabled = d.confirmWithFocus,
+                                onDecrease = { onConfirmDelayStep(-1) },
+                                onIncrease = { onConfirmDelayStep(1) },
+                            )
+                        }
                     }
                 }
 

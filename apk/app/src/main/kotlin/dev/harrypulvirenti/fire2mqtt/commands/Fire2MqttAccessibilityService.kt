@@ -43,6 +43,9 @@ class Fire2MqttAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            windowChangesMutable.tryEmit(Unit)
+        }
         val pkg = event?.let { decideForegroundPackage(it, packageName, windows) } ?: return
         foregroundPackagesMutable.tryEmit(pkg)
     }
@@ -174,6 +177,16 @@ class Fire2MqttAccessibilityService : AccessibilityService() {
 
         /** Emits the package name of each app that comes to the foreground. */
         val foregroundPackages: SharedFlow<String> = foregroundPackagesMutable.asSharedFlow()
+
+        // No replay: only changes after collection starts matter. Ticks may be dropped when
+        // nobody keeps up, which is fine because consumers debounce them anyway.
+        private val windowChangesMutable = MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+        )
+
+        /** Ticks when the window list changes (TYPE_WINDOWS_CHANGED), e.g. a panel closing. */
+        val windowChanges: SharedFlow<Unit> = windowChangesMutable.asSharedFlow()
 
         fun sendKey(keyCode: Int): Boolean {
             return instance?.let {

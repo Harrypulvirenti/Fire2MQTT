@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.harrypulvirenti.fire2mqtt.R
+import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
 import dev.harrypulvirenti.fire2mqtt.data.PermissionChecker
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningConfig
 import dev.harrypulvirenti.fire2mqtt.data.SettingsRepository
@@ -17,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.android.annotation.KoinViewModel
@@ -50,6 +52,7 @@ class SetupViewModel(
         state = _state.asStateFlow()
         initialLoad = viewModelScope.launch {
             val s = repository.load() // DataStore reads on its own IO executor
+            val detection = repository.detectionSettings.first()
             val snap = permSnapshot()
             _state.value = _state.value.copy(
                 host        = s.host,
@@ -59,6 +62,7 @@ class SetupViewModel(
                 useTls      = s.useTls,
                 deviceId    = s.deviceId,
                 topicPrefix = s.topicPrefix,
+                detection   = detection,
                 connection  = ConnState.Disconnected,
                 connectionMessage = if (s.host.isBlank()) TextValue.TextResource(R.string.msg_no_broker)
                                     else TextValue.TextResource(R.string.msg_not_tested),
@@ -133,6 +137,23 @@ class SetupViewModel(
     fun updateTopicPrefix(value: String) {
         viewModelScope.launch { repository.setTopicPrefix(value) }
         _state.value = _state.value.copy(topicPrefix = value)
+    }
+
+    // Current-app detection aid. Values are clamped here and in the repository; the
+    // watcher picks changes up from the DataStore flow straight away.
+
+    private fun updateDetection(change: (DetectionSettings) -> DetectionSettings) {
+        val next = change(_state.value.detection).let {
+            it.copy(confirmDelayMs = DetectionSettings.clampDelay(it.confirmDelayMs))
+        }
+        _state.value = _state.value.copy(detection = next)
+        viewModelScope.launch { repository.setDetection(next) }
+    }
+
+    fun updateConfirmWithFocus(value: Boolean) = updateDetection { it.copy(confirmWithFocus = value) }
+
+    fun stepConfirmDelay(steps: Int) = updateDetection {
+        it.copy(confirmDelayMs = it.confirmDelayMs + steps * DetectionSettings.CONFIRM_DELAY_STEP_MS)
     }
 
     fun updateUseTls(value: Boolean) {

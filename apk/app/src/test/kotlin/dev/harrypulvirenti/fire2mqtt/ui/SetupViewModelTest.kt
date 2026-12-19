@@ -1,5 +1,7 @@
 package dev.harrypulvirenti.fire2mqtt.ui
 
+import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
+import kotlinx.coroutines.flow.flowOf
 import android.app.Application
 import dev.harrypulvirenti.fire2mqtt.R
 import dev.harrypulvirenti.fire2mqtt.data.PermissionChecker
@@ -55,6 +57,7 @@ class SetupViewModelTest {
         app = mockk(relaxed = true)
         repository = mockk(relaxed = true)
         coEvery { repository.load() } returns SETTINGS
+        every { repository.detectionSettings } returns flowOf(DetectionSettings())
         permissionChecker = mockk {
             every { hasWriteSecureSettings() } returns true
             every { enableAll() } returns true
@@ -185,6 +188,31 @@ class SetupViewModelTest {
         assertEquals(ConnState.Disconnected, vm.state.value.connection)
         advanceUntilIdle()
         coVerify { repository.setUseTls(true) }
+    }
+
+    @Test
+    fun `detection changes are saved in one edit`() = runTest {
+        val vm = vm()
+        advanceUntilIdle()
+
+        vm.updateConfirmWithFocus(true)
+        vm.stepConfirmDelay(3)
+        advanceUntilIdle()
+
+        assertEquals(DetectionSettings(confirmWithFocus = true, confirmDelayMs = 800), vm.state.value.detection)
+        coVerify(exactly = 1) { repository.setDetection(DetectionSettings(confirmWithFocus = true, confirmDelayMs = 500)) }
+        coVerify(exactly = 1) { repository.setDetection(DetectionSettings(confirmWithFocus = true, confirmDelayMs = 800)) }
+    }
+
+    @Test
+    fun `confirm delay is clamped to its bounds`() = runTest {
+        val vm = vm()
+        advanceUntilIdle()
+
+        vm.stepConfirmDelay(-100)
+        assertEquals(DetectionSettings.MIN_CONFIRM_DELAY_MS, vm.state.value.detection.confirmDelayMs)
+        vm.stepConfirmDelay(100)
+        assertEquals(DetectionSettings.MAX_CONFIRM_DELAY_MS, vm.state.value.detection.confirmDelayMs)
     }
 
     @Test fun `enabling TLS on the default plaintext port switches to 8883`() = runTest(dispatcher) {

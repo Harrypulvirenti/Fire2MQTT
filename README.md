@@ -203,6 +203,26 @@ After setup, open **Configure** on the integration to adjust:
 - **State detection rules override**: advanced option to supply a custom JSON ruleset that overrides or extends the built-in playback state detection for a specific app.
 - **Reconfigure**: update the MQTT topic prefix without removing and re-adding the device.
 
+### App detection on the TV (APK setting)
+
+The setup screen on the TV has an **App Detection** card with an optional aid for devices
+where Current App sometimes sticks on the launcher ("Google TV"), System UI or Settings while
+another app is on screen (seen on slower Google TV devices, see #41). It is **off by default**,
+and with it off detection works exactly as before.
+
+- **Confirm current app with focused window** (delay 100–3000 ms, default 500 ms): after a
+  window event or a window-list change, wait the delay, then report the app whose window
+  actually has focus instead of trusting the event. While the screensaver runs, it is reported
+  as the current app. It needs the accessibility service, so on Fire OS 6.7 it has no effect.
+
+Use LEFT / RIGHT on the remote to change the delay. While it is on, each correction is also
+written to `/sdcard/Android/data/dev.harrypulvirenti.fire2mqtt/files/detection-corrections.log`
+(capped at about 200 KB), readable over ADB.
+
+| Default | Enabled |
+|---|---|
+| ![App Detection setting, off](docs/images/app-detection-settings-off.png) | ![App Detection setting, on](docs/images/app-detection-settings.png) |
+
 ---
 
 ## Keeping the APK up to date

@@ -63,6 +63,8 @@ class MainActivity : ComponentActivity() {
                         onStartService = vm::startService,
                         onStopService = vm::stopService,
                         onRecheck = vm::refreshPermissions,
+                        onConfirmWithFocusChange = vm::updateConfirmWithFocus,
+                        onConfirmDelayStep = vm::stepConfirmDelay,
                     )
                 }
             }

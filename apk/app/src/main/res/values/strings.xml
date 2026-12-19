@@ -88,4 +88,10 @@
     <string name="hint_select">Select</string>
     <string name="hint_back">Back</string>
     <string name="hint_footer">Fire TV · sideloaded</string>
+    <string name="card_app_detection">App Detection</string>
+    <string name="detect_confirm_focus">Confirm current app with focused window</string>
+    <string name="detect_confirm_focus_hint">For slow devices · SELECT to toggle</string>
+    <string name="detect_confirm_delay">Confirm delay</string>
+    <string name="detect_stepper_hint">LEFT / RIGHT to change</string>
+    <string name="detect_value_ms" translatable="false">%1$d ms</string>
 </resources>

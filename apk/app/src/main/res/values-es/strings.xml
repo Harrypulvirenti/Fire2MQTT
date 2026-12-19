@@ -83,4 +83,9 @@
     <string name="hint_select">Seleccionar</string>
     <string name="hint_back">Atrás</string>
     <string name="hint_footer">Fire TV · sideloaded</string>
+    <string name="card_app_detection">Detección de apps</string>
+    <string name="detect_confirm_focus">Confirmar la app actual con la ventana enfocada</string>
+    <string name="detect_confirm_focus_hint">Para dispositivos lentos · SELECT para cambiar</string>
+    <string name="detect_confirm_delay">Retardo de confirmación</string>
+    <string name="detect_stepper_hint">IZQUIERDA / DERECHA para cambiar</string>
 </resources>
