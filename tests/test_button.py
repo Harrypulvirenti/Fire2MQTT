@@ -70,6 +70,32 @@ async def test_reprovision_pushes_config_over_adb(
     provision.assert_awaited_once_with(hass, "10.0.0.88", config, ADB_PORT)
 
 
+async def test_reprovision_pushes_the_saved_custom_user(
+    hass: HomeAssistant, online_with_apps, setup_integration, mock_mqtt_subscribe
+):
+    hass.config_entries.async_update_entry(
+        setup_integration,
+        data={**setup_integration.data, "broker_username": "tvuser", "broker_password": "tvpass"},
+    )
+    await mock_mqtt_subscribe.deliver(
+        TOPIC_DEVICE, json.dumps({"model": "Fire TV", "fire_os": "11", "ip": "10.0.0.88"})
+    )
+    await hass.async_block_till_done()
+
+    recovery = AsyncMock(return_value=object())
+    with (
+        patch("custom_components.fire2mqtt.adb_provision.async_recovery_broker_config", recovery),
+        patch(
+            "custom_components.fire2mqtt.adb_provision.async_provision",
+            AsyncMock(return_value=ProvisionResult(installed=False, launched=True)),
+        ),
+    ):
+        await hass.services.async_call(
+            "button", "press", {"entity_id": REPROVISION}, blocking=True
+        )
+    assert recovery.await_args.kwargs["credentials"] == ("tvuser", "tvpass")
+
+
 async def test_reprovision_available_when_device_offline(
     hass: HomeAssistant, setup_integration, mock_mqtt_subscribe
 ):

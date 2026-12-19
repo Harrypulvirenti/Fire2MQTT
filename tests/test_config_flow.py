@@ -1,6 +1,8 @@
 """Tests for the Fire2MQTT config flow and options flow."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -14,6 +16,7 @@ from custom_components.fire2mqtt.const import (
     CONF_BROKER_PASSWORD,
     CONF_BROKER_PORT,
     CONF_BROKER_USERNAME,
+    CONF_CUSTOM_MQTT_USER,
     CONF_DEVICE_ID,
     CONF_ENABLED_APPS,
     CONF_FIRE_TV_IP,
@@ -372,42 +375,381 @@ async def test_nested_topic_prefix_accepted(hass: HomeAssistant):
 
 # ── reconfigure flow ──────────────────────────────────────────────────────────
 
-async def test_reconfigure_updates_topic_prefix(hass: HomeAssistant):
+def _reconfigure_entry(hass: HomeAssistant, ip: str | None = "10.0.0.50", **data) -> MockConfigEntry:
+    """A Fire2MQTT entry for the reconfigure flow. With ``ip``, it looks loaded: the device
+    has reported its address (what the flow re-provisions to)."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=f"{DOMAIN}_living_room",
-        data={CONF_DEVICE_ID: "living_room", CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX},
+        data={CONF_DEVICE_ID: "living_room", CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX, **data},
     )
     entry.add_to_hass(hass)
+    if ip is not None:
+        entry.runtime_data = SimpleNamespace(
+            coordinator=SimpleNamespace(data=SimpleNamespace(device_info={"ip": ip}))
+        )
+    return entry
 
+
+class _Device:
+    """Stands in for MQTT + ADB during reconfigure: records the pushed broker config and
+    answers on the status topic like the app would (a retained copy on subscribe, then a
+    live ``online`` once provisioned, unless ``comes_online`` is False)."""
+
+    def __init__(self, comes_online: bool = True, provision_error=None) -> None:
+        self.comes_online = comes_online
+        self.provision_error = provision_error
+        self.callbacks: dict[str, list] = {}
+        self.configs: list = []
+        self.unsubscribed = 0
+        self.entry = None  # set to record the entry data seen while provisioning
+        self.data_at_provision = None
+
+    @staticmethod
+    def _msg(topic: str, payload: str, retain: bool):
+        return SimpleNamespace(topic=topic, payload=payload, retain=retain)
+
+    async def subscribe(self, hass, topic, callback):
+        self.callbacks.setdefault(topic, []).append(callback)
+        callback(self._msg(topic, "online", retain=True))  # stale retained copy
+
+        def _unsub():
+            self.unsubscribed += 1
+
+        return _unsub
+
+    async def provision(self, hass, host, config, port):
+        from custom_components.fire2mqtt.adb_provision import ProvisionResult
+
+        if self.provision_error is not None:
+            raise self.provision_error
+        self.configs.append((host, config))
+        if self.entry is not None:
+            self.data_at_provision = dict(self.entry.data)
+        if self.comes_online:
+            topic = f"{config.topic_prefix}/{config.device_id}/status"
+            for cb in self.callbacks.get(topic, []):
+                cb(self._msg(topic, "online", retain=False))
+        return ProvisionResult(launched=True)
+
+    @contextmanager
+    def patched(self):
+        with (
+            patch("homeassistant.components.mqtt.async_subscribe", side_effect=self.subscribe),
+            patch(
+                "custom_components.fire2mqtt.adb_provision.async_provision",
+                side_effect=self.provision,
+            ),
+            patch("custom_components.fire2mqtt.config_flow._RECONFIGURE_ONLINE_TIMEOUT", 0.05),
+            # The entry isn't really set up here; reloading it is HA's job, not under test.
+            patch("homeassistant.config_entries.ConfigEntries.async_schedule_reload") as reload,
+        ):
+            self.reload = reload
+            yield
+
+
+async def _reconfigure(hass: HomeAssistant, entry: MockConfigEntry, user_input: dict, device: _Device):
     result = await entry.start_reconfigure_flow(hass)
     assert result["type"] == "form"
-    assert result["step_id"] == "reconfigure"
+    with device.patched():
+        return await hass.config_entries.flow.async_configure(result["flow_id"], user_input=user_input)
 
-    with _patch_mqtt_client():
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], user_input={CONF_TOPIC_PREFIX: "newprefix"}
-        )
+
+def _custom_user_section(result):
+    """Return (section marker, {field: suggested value}) for the form's custom-user section."""
+    for marker, value in result["data_schema"].schema.items():
+        if marker.schema == CONF_CUSTOM_MQTT_USER:
+            suggested = {
+                inner.schema: (inner.description or {}).get("suggested_value")
+                for inner in value.schema.schema
+            }
+            return value, suggested
+    raise AssertionError("no custom MQTT user section")
+
+
+async def test_reconfigure_shows_collapsed_empty_custom_user_section(hass: HomeAssistant):
+    entry = _reconfigure_entry(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    section, suggested = _custom_user_section(result)
+    assert section.options["collapsed"] is True
+    assert suggested == {CONF_BROKER_USERNAME: None, CONF_BROKER_PASSWORD: None}
+
+
+async def test_reconfigure_prefills_saved_username_but_never_the_password(hass: HomeAssistant):
+    entry = _reconfigure_entry(hass, broker_username="tvuser", broker_password="tvpass")
+    result = await entry.start_reconfigure_flow(hass)
+    section, suggested = _custom_user_section(result)
+    assert section.options["collapsed"] is False
+    assert suggested == {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: None}
+
+
+async def test_reconfigure_updates_topic_prefix(hass: HomeAssistant):
+    """The new prefix is saved and pushed to the app, which used to keep the old one."""
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass)
+    device = _Device()
+    result = await _reconfigure(hass, entry, {CONF_TOPIC_PREFIX: "newprefix"}, device)
     assert result["type"] == "abort"
     assert result["reason"] == "reconfigure_successful"
     assert entry.data[CONF_TOPIC_PREFIX] == "newprefix"
     assert entry.data[CONF_DEVICE_ID] == "living_room"
+    host, config = device.configs[0]
+    assert host == "10.0.0.50"
+    assert config.topic_prefix == "newprefix"
+    assert device.unsubscribed == 1
+    device.reload.assert_called_once_with(entry.entry_id)
+
+
+async def test_reconfigure_leaves_reloading_a_loaded_entry_to_its_update_listener(
+    hass: HomeAssistant,
+):
+    """Saving a loaded entry already reloads it (update listener); don't reload it twice."""
+    from homeassistant.config_entries import ConfigEntryState
+
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    device = _Device()
+    result = await _reconfigure(hass, entry, {CONF_TOPIC_PREFIX: "newprefix"}, device)
+    assert result["reason"] == "reconfigure_successful"
+    device.reload.assert_not_called()
 
 
 async def test_reconfigure_rejects_invalid_prefix(hass: HomeAssistant):
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        unique_id=f"{DOMAIN}_living_room",
-        data={CONF_DEVICE_ID: "living_room", CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX},
-    )
-    entry.add_to_hass(hass)
-
-    result = await entry.start_reconfigure_flow(hass)
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], user_input={CONF_TOPIC_PREFIX: "nope+wild"}
-    )
+    entry = _reconfigure_entry(hass)
+    device = _Device()
+    result = await _reconfigure(hass, entry, {CONF_TOPIC_PREFIX: "nope+wild"}, device)
     assert result["type"] == "form"
     assert result["errors"].get(CONF_TOPIC_PREFIX) == "invalid_topic_prefix"
+    assert device.configs == []
+
+
+async def test_reconfigure_without_custom_user_pushes_ha_login(hass: HomeAssistant):
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883, username="ha", password="ha-pass")
+    entry = _reconfigure_entry(hass)
+    device = _Device()
+    await _reconfigure(hass, entry, {CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX}, device)
+    _, config = device.configs[0]
+    assert (config.username, config.password) == ("ha", "ha-pass")
+    assert CONF_BROKER_USERNAME not in entry.data
+    assert CONF_BROKER_PASSWORD not in entry.data
+
+
+async def test_reconfigure_saves_custom_user_and_pushes_it(hass: HomeAssistant):
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883, username="ha", password="ha-pass")
+    entry = _reconfigure_entry(hass)
+    device = _Device()
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
+    assert entry.data[CONF_BROKER_PASSWORD] == "tvpass"
+    _, config = device.configs[0]
+    assert (config.username, config.password) == ("tvuser", "tvpass")
+    assert config.host == "192.168.1.50"  # broker address still comes from HA's MQTT entry
+
+
+async def test_reconfigure_empty_password_keeps_the_saved_one(hass: HomeAssistant):
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883, username="ha", password="ha-pass")
+    entry = _reconfigure_entry(hass, broker_username="tvuser", broker_password="tvpass")
+    device = _Device()
+    await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser"},
+    }, device)
+    assert entry.data[CONF_BROKER_PASSWORD] == "tvpass"
+    _, config = device.configs[0]
+    assert (config.username, config.password) == ("tvuser", "tvpass")
+
+
+async def test_reconfigure_prefix_only_keeps_saved_custom_user(hass: HomeAssistant):
+    """Submitting with the section untouched (username still prefilled) keeps the login."""
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883, username="ha", password="ha-pass")
+    entry = _reconfigure_entry(hass, broker_username="tvuser", broker_password="tvpass")
+    device = _Device()
+    await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: "newprefix",
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser"},
+    }, device)
+    assert entry.data[CONF_TOPIC_PREFIX] == "newprefix"
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
+    assert entry.data[CONF_BROKER_PASSWORD] == "tvpass"
+
+
+async def test_reconfigure_new_username_needs_a_password(hass: HomeAssistant):
+    entry = _reconfigure_entry(hass, broker_username="tvuser", broker_password="tvpass")
+    device = _Device()
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "other"},
+    }, device)
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "password_required"}
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
+    assert device.configs == []
+    # The re-shown form keeps what was typed.
+    _, suggested = _custom_user_section(result)
+    assert suggested[CONF_BROKER_USERNAME] == "other"
+
+
+async def test_reconfigure_password_without_username_is_rejected(hass: HomeAssistant):
+    entry = _reconfigure_entry(hass)
+    device = _Device()
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "username_required"}
+    assert device.configs == []
+
+
+async def test_reconfigure_clearing_username_returns_to_ha_login(hass: HomeAssistant):
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883, username="ha", password="ha-pass")
+    entry = _reconfigure_entry(hass, broker_username="tvuser", broker_password="tvpass")
+    device = _Device()
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {},
+    }, device)
+    assert result["reason"] == "reconfigure_successful"
+    assert CONF_BROKER_USERNAME not in entry.data
+    assert CONF_BROKER_PASSWORD not in entry.data
+    _, config = device.configs[0]
+    assert (config.username, config.password) == ("ha", "ha-pass")
+
+
+async def test_reconfigure_adb_failure_still_saves_and_warns(hass: HomeAssistant):
+    from custom_components.fire2mqtt.adb_provision import ProvisionError
+
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass)
+    device = _Device(provision_error=ProvisionError("adb_unreachable", "timed out"))
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert result["type"] == "abort"
+    assert result["reason"] == "reconfigure_not_provisioned"
+    assert "timed out" in result["description_placeholders"]["detail"]
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
+    assert device.unsubscribed == 1
+    device.reload.assert_called_once_with(entry.entry_id)
+
+
+async def test_reconfigure_unexpected_adb_error_still_saves_and_warns(hass: HomeAssistant):
+    """ADB can drop mid-way (after connecting) with errors that aren't ProvisionError."""
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass)
+    device = _Device(provision_error=TimeoutError("connection dropped"))
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert result["type"] == "abort"
+    assert result["reason"] == "reconfigure_not_provisioned"
+    assert "connection dropped" in result["description_placeholders"]["detail"]
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
+    assert device.unsubscribed == 1
+
+
+async def test_reconfigure_saves_the_login_before_pushing_it(hass: HomeAssistant):
+    """If HA stops mid-way, the app must not hold a login HA doesn't remember."""
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass)
+    device = _Device()
+    device.entry = entry
+    await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert device.data_at_provision[CONF_BROKER_USERNAME] == "tvuser"
+    assert device.data_at_provision[CONF_BROKER_PASSWORD] == "tvpass"
+
+
+async def test_reconfigure_prefix_saved_only_after_the_app_confirms_it(hass: HomeAssistant):
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass)
+    device = _Device()
+    device.entry = entry
+    await _reconfigure(hass, entry, {CONF_TOPIC_PREFIX: "newprefix"}, device)
+    assert device.data_at_provision[CONF_TOPIC_PREFIX] == DEFAULT_TOPIC_PREFIX
+    assert entry.data[CONF_TOPIC_PREFIX] == "newprefix"
+
+
+@pytest.mark.parametrize(
+    ("ip", "device_kwargs"),
+    [
+        pytest.param(None, {}, id="ip_unknown"),
+        pytest.param("10.0.0.50", {"provision_error": "adb"}, id="adb_failed"),
+        pytest.param("10.0.0.50", {"comes_online": False}, id="not_online"),
+    ],
+)
+async def test_reconfigure_keeps_the_old_prefix_unless_the_app_confirms_it(
+    hass: HomeAssistant, ip, device_kwargs
+):
+    """HA learns the device's IP from what the app publishes under the prefix. Listening on a
+    prefix the app never used would lose the IP, and with it Re-provision and Reconfigure."""
+    from custom_components.fire2mqtt.adb_provision import ProvisionError
+
+    if device_kwargs.get("provision_error") == "adb":
+        device_kwargs = {"provision_error": ProvisionError("adb_unreachable", "timed out")}
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass, ip=ip)
+    device = _Device(**device_kwargs)
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: "newprefix",
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert result["type"] == "abort"
+    assert result["reason"] == "reconfigure_prefix_not_changed"
+    assert result["description_placeholders"]["detail"]
+    assert entry.data[CONF_TOPIC_PREFIX] == DEFAULT_TOPIC_PREFIX
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"  # the login is saved regardless
+
+
+async def test_reconfigure_unknown_device_ip_still_saves_and_warns(hass: HomeAssistant):
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass, ip=None)  # not loaded / never reported state/device
+    device = _Device()
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert result["reason"] == "reconfigure_not_provisioned"
+    assert result["description_placeholders"]["detail"]
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
+    assert device.configs == []
+
+
+async def test_reconfigure_without_ha_mqtt_broker_still_saves_and_warns(hass: HomeAssistant):
+    entry = _reconfigure_entry(hass)  # no HA MQTT entry to take the broker address from
+    device = _Device()
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert result["reason"] == "reconfigure_not_provisioned"
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
+    assert device.configs == []
+
+
+async def test_reconfigure_warns_when_app_does_not_come_back_online(hass: HomeAssistant):
+    """Only a live ``online`` counts: the retained copy from before re-provisioning must not."""
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass)
+    device = _Device(comes_online=False)
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "wrong"},
+    }, device)
+    assert result["type"] == "abort"
+    assert result["reason"] == "reconfigure_not_online"
+    assert entry.data[CONF_BROKER_PASSWORD] == "wrong"  # saved; fixable by reconfiguring again
+    assert len(device.configs) == 1
+    assert device.unsubscribed == 1
 
 
 # ── options: state detection rules override ──────────────────────────────────

@@ -73,10 +73,12 @@ class Fire2MqttApkUpdate(Fire2MqttEntity, UpdateEntity):
             raise HomeAssistantError(f"APK update failed ({err.reason}): {err}") from err
 
     async def _async_recovery_config(self):
-        """Rebuild the broker config from HA's MQTT integration + this entry, for use when a
-        signing-key change forces a clean reinstall. Returns None if no MQTT broker is set up."""
-        from .adb_provision import async_recovery_broker_config
+        """Rebuild the broker config from HA's MQTT integration + this entry (including its saved
+        dedicated broker user, if any), for use when a signing-key change forces a clean
+        reinstall. Returns None if no MQTT broker is set up."""
+        from .adb_provision import async_recovery_broker_config, saved_broker_credentials
 
         return await async_recovery_broker_config(
-            self.hass, self.coordinator.device_id, self.coordinator.topic_prefix
+            self.hass, self.coordinator.device_id, self.coordinator.topic_prefix,
+            credentials=saved_broker_credentials(self.coordinator.config_entry.data),
         )

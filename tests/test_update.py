@@ -82,3 +82,24 @@ async def test_install_raises_when_ip_unknown(hass: HomeAssistant, online, mock_
         await hass.services.async_call(
             "update", "install", {"entity_id": UPDATE}, blocking=True
         )
+
+
+async def test_install_recovery_config_uses_the_saved_custom_user(
+    hass: HomeAssistant, online, mock_mqtt_subscribe, setup_integration
+):
+    hass.config_entries.async_update_entry(
+        setup_integration,
+        data={**setup_integration.data, "broker_username": "tvuser", "broker_password": "tvpass"},
+    )
+    await mock_mqtt_subscribe.deliver(TOPIC_DEVICE, _device("0.1.0", ip="10.0.0.77"))
+    await hass.async_block_till_done()
+
+    recovery = AsyncMock(return_value=None)
+    with (
+        patch("custom_components.fire2mqtt.adb_provision.async_recovery_broker_config", recovery),
+        patch("custom_components.fire2mqtt.adb_provision.async_update_apk", AsyncMock()),
+    ):
+        await hass.services.async_call(
+            "update", "install", {"entity_id": UPDATE}, blocking=True
+        )
+    assert recovery.await_args.kwargs["credentials"] == ("tvuser", "tvpass")

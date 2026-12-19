@@ -19,7 +19,9 @@ import logging
 import os
 import shlex
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -28,6 +30,8 @@ from homeassistant.loader import async_get_integration
 from .const import (
     ADB_KEY_FILENAME,
     ADB_PORT,
+    CONF_BROKER_PASSWORD,
+    CONF_BROKER_USERNAME,
     DOMAIN,
     EXTRA_BROKER_HOST,
     EXTRA_BROKER_PASSWORD,
@@ -345,14 +349,27 @@ async def async_provision(
         await device.close()
 
 
+def saved_broker_credentials(data: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The dedicated broker user saved in Reconfigure, as ``(username, password)``, or None."""
+    username = data.get(CONF_BROKER_USERNAME)
+    if not username:
+        return None
+    return username, data.get(CONF_BROKER_PASSWORD, "")
+
+
 async def async_recovery_broker_config(
-    hass: HomeAssistant, device_id: str, topic_prefix: str
+    hass: HomeAssistant,
+    device_id: str,
+    topic_prefix: str,
+    credentials: tuple[str, str] | None = None,
 ) -> "BrokerConfig | None":
     """Rebuild a :class:`BrokerConfig` from HA's MQTT integration plus the given ids.
 
     Lets the integration re-push broker settings over ADB (update self-heal, manual
-    re-provision) using the same credentials HA already uses — no retyping, no stale
-    hand-entered values. Returns ``None`` when no MQTT broker is configured in HA.
+    re-provision, reconfigure) without retyping. The broker address always comes from HA's
+    MQTT integration; the login does too, unless ``credentials`` (the dedicated broker user
+    saved in Reconfigure, see :func:`saved_broker_credentials`) is given. Returns ``None``
+    when no MQTT broker is configured in HA.
     """
     from .config_flow import _mqtt_broker_defaults
     from .const import (
@@ -371,8 +388,8 @@ async def async_recovery_broker_config(
     return BrokerConfig(
         host=host,
         port=port,
-        username=defaults.get(CONF_BROKER_USERNAME, ""),
-        password=defaults.get(CONF_BROKER_PASSWORD, ""),
+        username=credentials[0] if credentials else defaults.get(CONF_BROKER_USERNAME, ""),
+        password=credentials[1] if credentials else defaults.get(CONF_BROKER_PASSWORD, ""),
         device_id=device_id,
         topic_prefix=topic_prefix,
         use_tls=port == 8883,

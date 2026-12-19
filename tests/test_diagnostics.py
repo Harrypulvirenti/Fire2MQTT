@@ -29,3 +29,20 @@ async def test_diagnostics_redacts_network_identifiers(
     assert diag["state"]["device"]["ip"] == "**REDACTED**"
     assert diag["state"]["device"]["mac"] == "**REDACTED**"
     assert diag["entry"]["data"]["device_id"] == "test_device"
+
+
+async def test_diagnostics_redacts_the_saved_broker_login(
+    hass: HomeAssistant, setup_integration, mock_mqtt_subscribe
+):
+    hass.config_entries.async_update_entry(
+        setup_integration,
+        data={**setup_integration.data, "broker_username": "tvuser", "broker_password": "tvpass"},
+    )
+    await mock_mqtt_subscribe.deliver(TOPIC_STATUS, "online")
+    await hass.async_block_till_done()
+
+    diag = await async_get_config_entry_diagnostics(hass, setup_integration)
+
+    assert diag["entry"]["data"]["broker_password"] == "**REDACTED**"
+    assert diag["entry"]["data"]["broker_username"] == "**REDACTED**"
+    assert "tvpass" not in json.dumps(diag)

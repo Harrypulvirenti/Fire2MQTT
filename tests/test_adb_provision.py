@@ -544,3 +544,43 @@ async def test_download_falls_back_to_latest_for_unreleased_version(
 
     assert await _download_and_read(hass) == _APK_BYTES
     assert session.requested[-1].endswith("v0.7.3/app-release.apk")
+
+
+# ── recovery broker config (Re-provision, Update self-heal, Reconfigure) ─────
+
+async def test_recovery_config_uses_ha_mqtt_login_by_default(hass: HomeAssistant):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.fire2mqtt.adb_provision import async_recovery_broker_config
+
+    MockConfigEntry(
+        domain="mqtt", data={"broker": "192.168.1.50", "port": 1883, "username": "ha", "password": "ha-pass"}
+    ).add_to_hass(hass)
+    config = await async_recovery_broker_config(hass, "living_room", "fire2mqtt")
+    assert (config.host, config.port) == ("192.168.1.50", 1883)
+    assert (config.username, config.password) == ("ha", "ha-pass")
+
+
+async def test_recovery_config_prefers_the_saved_custom_user(hass: HomeAssistant):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.fire2mqtt.adb_provision import async_recovery_broker_config
+
+    MockConfigEntry(
+        domain="mqtt", data={"broker": "192.168.1.50", "port": 1883, "username": "ha", "password": "ha-pass"}
+    ).add_to_hass(hass)
+    config = await async_recovery_broker_config(
+        hass, "living_room", "fire2mqtt", credentials=("tvuser", "tvpass")
+    )
+    assert (config.host, config.port) == ("192.168.1.50", 1883)
+    assert (config.username, config.password) == ("tvuser", "tvpass")
+
+
+def test_saved_broker_credentials():
+    from custom_components.fire2mqtt.adb_provision import saved_broker_credentials
+
+    assert saved_broker_credentials({"device_id": "x"}) is None
+    assert saved_broker_credentials({"broker_username": "", "broker_password": "p"}) is None
+    assert saved_broker_credentials(
+        {"broker_username": "tvuser", "broker_password": "tvpass"}
+    ) == ("tvuser", "tvpass")

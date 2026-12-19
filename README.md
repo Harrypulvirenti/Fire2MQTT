@@ -201,7 +201,11 @@ After setup, open **Configure** on the integration to adjust:
 - **Enabled apps**: choose which of the 16 curated apps appear in the source list and get launch buttons. Useful if you want fewer entities or don't have certain apps installed.
 - **Idle timeout** (1–120 min, default 10 min): how long the stick can sit on the home screen launcher before the media player state switches from `idle` to `off`.
 - **State detection rules override**: advanced option to supply a custom JSON ruleset that overrides or extends the built-in playback state detection for a specific app.
-- **Reconfigure**: update the MQTT topic prefix without removing and re-adding the device.
+- **Reconfigure**: update the MQTT topic prefix, or set a **custom MQTT user** for the app, without removing and re-adding the device. Saving re-provisions the device over ADB and waits for the app to reconnect, so you see right away whether the new settings work.
+
+### Using a dedicated MQTT user
+
+By default the app logs in with Home Assistant's own MQTT login, which usually has full access to the broker. To limit what the device can do, create a broker user for it (for example one allowed only its own topic prefix, `fire2mqtt/#` by default), then enter it under **Reconfigure → Custom MQTT user**. Home Assistant keeps it and re-sends it on every re-provision (the Re-provision button, and the signing-key self-heal) instead of its own login. Clear the username to go back to Home Assistant's login.
 
 ### App detection on the TV (APK setting)
 
@@ -231,8 +235,8 @@ The `update.<device>_app` entity tracks the installed APK version against the la
 GitHub release:
 
 - **One-click update over ADB**: install button pushes the new APK directly to the stick
-- **Signing-key self-heal**: if the APK is reinstalled under a new signing key (e.g. switching from a debug to release build), the update entity detects the mismatch and automatically re-provisions broker credentials so the app reconnects without any manual steps
-- **Re-provision button**: if the app loses its broker config (e.g. after a factory reset or accidental uninstall), the Re-provision button re-pushes credentials over ADB without a full reinstall, and reports success or failure as a Home Assistant notification
+- **Signing-key self-heal**: if the APK is reinstalled under a new signing key (e.g. switching from a debug to release build), the update entity detects the mismatch and automatically re-provisions broker credentials (your custom MQTT user, if set) so the app reconnects without any manual steps
+- **Re-provision button**: if the app loses its broker config (e.g. after a factory reset or accidental uninstall), the Re-provision button re-pushes credentials (your custom MQTT user, if set) over ADB without a full reinstall, and reports success or failure as a Home Assistant notification
 
 Both the Update entity and the Re-provision button remain available in HA even when the
 device is offline, so you can always recover without physical access to the stick.

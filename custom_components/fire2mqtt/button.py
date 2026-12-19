@@ -101,10 +101,12 @@ class ReprovisionButton(Fire2MqttEntity, ButtonEntity):
             ProvisionError,
             async_provision,
             async_recovery_broker_config,
+            saved_broker_credentials,
         )
 
         config = await async_recovery_broker_config(
-            self.hass, self.coordinator.device_id, self.coordinator.topic_prefix
+            self.hass, self.coordinator.device_id, self.coordinator.topic_prefix,
+            credentials=saved_broker_credentials(self.coordinator.config_entry.data),
         )
         if config is None:
             raise HomeAssistantError(
