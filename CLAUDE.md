@@ -92,6 +92,21 @@ One issue, one branch, one **git worktree** (`wt switch --create <branch>` with 
 - **Agents never merge**, comment on issues or cut releases; those are the maintainer's.
 - **Public repo**: no secrets, local paths, device identifiers or personal data in commits, PRs, issues or tracked files.
 
+## Shared machine: clean up what you start
+
+Other projects build and run on the same machine. Memory and CPU are shared, so **whoever starts a process stops it**, and nothing of ours keeps running while unused: Gradle and Kotlin daemons, emulators and simulators, `tools/mqtt_simulator.py`, local brokers, log tails, watchers, background shells.
+
+- **While working**: at each natural pause (a suite finished, a switch of task, a wait for review), check what you have running and stop what the next step does not need.
+- **When a task ends**, finished or abandoned: stop everything it started, then check that it is gone. The task is not done before that. A coordinating session also checks after each agent it closes.
+- **Only ours.** Stop a process if you or an agent you coordinate started it, or if its command line or working directory points to this repo or one of its worktrees and no live task uses it. Anything else belongs to another project: leave it, and mention it to the maintainer if it looks forgotten. Stop by PID or device, never by name (`pkill java`, `killall`).
+- **Gradle**: use `./gradlew --no-daemon …` for a one-off or final build; keep the daemon only while iterating. `./gradlew --stop` stops the daemons of **every** project on the same Gradle version, so run it only when no other project is building with that version; otherwise stop your daemon by PID.
+- **Emulators**: reuse one that is already ours rather than booting another, and shut it down after the check (`adb -s <serial> emu kill`). Leave the adb server running: other projects use it.
+
+```bash
+# What is running, with memory (KB) and age
+ps -axo pid,ppid,rss,etime,command | grep -Ei 'gradle|kotlin|qemu|emulator|simulator|mosquitto' | grep -v grep
+```
+
 ## Using the knowledge graph (graphify)
 
 **Check the prebuilt graph first.** A knowledge graph of this repo is committed in `graphify-out/` — start with `graphify-out/GRAPH_REPORT.md` (hub nodes, cross-module connections, surprising links) and open `graphify-out/graph.html` in a browser for the interactive view. For "how does X work / what connects to Y / trace the flow through Z" questions, query the graph instead of grepping cold:
