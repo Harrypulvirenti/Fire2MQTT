@@ -107,6 +107,14 @@
   "options": {
     "step": {
       "init": {
+        "title": "Fire2MQTT",
+        "menu_options": {
+          "settings": "Settings",
+          "pair_remote": "Pair remote",
+          "unpair_remote": "Unpair remote"
+        }
+      },
+      "settings": {
         "title": "Fire2MQTT options",
         "data": {
           "enabled_apps": "App launcher buttons to create",
@@ -116,10 +124,33 @@
         "data_description": {
           "state_detection_rules_override": "Optional JSON object mapping an Android package name to a python-androidtv-style rule list, e.g. {\"com.netflix.ninja\": [{\"playing\": {\"media_session_state\": 3}}, \"idle\"]}. Leave empty to use the built-in rules."
         }
+      },
+      "pair_remote": {
+        "title": "Pair the Fire TV remote",
+        "description": "Lets Home Assistant press the arrows, OK, Back, Home and Menu directly on the Fire TV. Turn the TV on first. When you submit, a PIN appears on the TV screen."
+      },
+      "pair_pin": {
+        "title": "Enter the PIN",
+        "description": "Type the PIN shown on the TV. If it has disappeared, close this window and start again.",
+        "data": {
+          "pin": "PIN"
+        }
+      },
+      "unpair_remote": {
+        "title": "Unpair the remote",
+        "description": "Home Assistant forgets the pairing key, and all remote keys go through the Fire2MQTT app again. The TV may still list Home Assistant as a paired device."
       }
     },
     "error": {
-      "invalid_rules_override": "The rules override must be a JSON object mapping package names to rule lists."
+      "invalid_rules_override": "The rules override must be a JSON object mapping package names to rule lists.",
+      "no_ip": "The Fire TV has not reported its IP address yet. Check that the Fire2MQTT app is running and connected.",
+      "cannot_connect": "The Fire TV did not answer. Check that it is on and on the same network.",
+      "remote_error": "The Fire TV gave an unexpected answer. Try again.",
+      "invalid_pin": "The Fire TV did not accept this PIN. Check it, or close this window and start again for a new one."
+    },
+    "abort": {
+      "remote_paired": "The remote is paired. Arrows, OK, Back, Home and Menu now go straight to the Fire TV.",
+      "remote_unpaired": "The remote is unpaired."
     }
   }
 }

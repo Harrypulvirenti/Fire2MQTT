@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
+from multidict import CIMultiDict
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.fire2mqtt.config_flow import Fire2MqttConfigFlow
@@ -22,6 +25,7 @@ from custom_components.fire2mqtt.const import (
     CONF_ENABLED_APPS,
     CONF_FIRE_TV_IP,
     CONF_IDLE_TIMEOUT,
+    CONF_REMOTE_TOKEN,
     CONF_TOPIC_PREFIX,
     CONF_USE_TLS,
     DEFAULT_IDLE_TIMEOUT,
@@ -29,6 +33,12 @@ from custom_components.fire2mqtt.const import (
     DOMAIN,
 )
 from custom_components.fire2mqtt.data.apps import CURATED_APPS
+from custom_components.fire2mqtt.network_remote import (
+    NetworkRemoteAuthError,
+    NetworkRemoteError,
+    NetworkRemoteUnreachable,
+)
+from tests.conftest import TOPIC_DEVICE, TOPIC_STATUS
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -335,13 +345,19 @@ async def test_options_flow_shows_form(hass: HomeAssistant, config_entry_with_op
     result = await hass.config_entries.options.async_init(
         config_entry_with_options.entry_id
     )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"next_step_id": "settings"}
+    )
     assert result["type"] == "form"
-    assert result["step_id"] == "init"
+    assert result["step_id"] == "settings"
 
 
 async def test_options_flow_saves_selection(hass: HomeAssistant, config_entry_with_options):
     result = await hass.config_entries.options.async_init(
         config_entry_with_options.entry_id
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"next_step_id": "settings"}
     )
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
@@ -372,6 +388,308 @@ async def test_nested_topic_prefix_accepted(hass: HomeAssistant):
             flow_id, user_input={**VALID_INPUT, CONF_TOPIC_PREFIX: "home/media/fire2mqtt"},
         )
     assert result["type"] == "create_entry"
+
+
+# ── pairing the network remote (options flow) ───────────────────────────────
+
+PAIR_TOKEN = "tok-example"
+PIN = "1234-5678"
+TV_HOST = "10.0.0.50"
+
+_PAIR_ERRORS = [
+    pytest.param(
+        NetworkRemoteUnreachable("The Fire TV did not answer after a wake-up call."),
+        "cannot_connect",
+        id="unreachable",
+    ),
+    pytest.param(
+        NetworkRemoteError("No answer from the Fire TV; the request may have arrived."),
+        "remote_error",
+        id="remote_error",
+    ),
+]
+
+_PIN_ERRORS = _PAIR_ERRORS + [
+    pytest.param(
+        NetworkRemoteAuthError("The TV refused the request (403)."), "invalid_pin", id="auth"
+    ),
+]
+
+
+def _pairing_entry(hass: HomeAssistant, **data) -> MockConfigEntry:
+    """An entry that looks loaded: the device has reported its address, as pairing needs."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_DEVICE_ID: "living_room", CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX, **data},
+        options={CONF_ENABLED_APPS: ["netflix"], CONF_IDLE_TIMEOUT: 5},
+    )
+    entry.add_to_hass(hass)
+    entry.runtime_data = SimpleNamespace(
+        coordinator=SimpleNamespace(data=SimpleNamespace(device_info={"ip": TV_HOST}))
+    )
+    return entry
+
+
+@contextmanager
+def _remote(request_pin=None, verify_pin=None):
+    """Stand in for the TV during pairing; yields the two mocks.
+
+    ``request_pin``/``verify_pin`` are what the calls return, raise or work through, so a
+    failure can be followed by a success in the same test.
+    """
+    request = AsyncMock(side_effect=request_pin)
+    verify = AsyncMock(side_effect=verify_pin if verify_pin is not None else [PAIR_TOKEN])
+    with patch(
+        "custom_components.fire2mqtt.config_flow.FireTvNetworkRemote.async_request_pin", request
+    ), patch(
+        "custom_components.fire2mqtt.config_flow.FireTvNetworkRemote.async_verify_pin", verify
+    ):
+        yield request, verify
+
+
+async def _options_step(hass: HomeAssistant, entry: MockConfigEntry, step: str):
+    """Open the options flow and pick one of its menu entries."""
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == "menu"
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"next_step_id": step}
+    )
+
+
+async def test_options_menu_without_a_token(hass: HomeAssistant):
+    """Nothing is paired yet, so there is nothing to unpair."""
+    entry = _pairing_entry(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == "menu"
+    assert result["step_id"] == "init"
+    assert set(result["menu_options"]) == {"settings", "pair_remote"}
+
+
+async def test_options_menu_with_a_token(hass: HomeAssistant):
+    """A paired entry can also forget the pairing key."""
+    entry = _pairing_entry(hass, **{CONF_REMOTE_TOKEN: PAIR_TOKEN})
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert set(result["menu_options"]) == {"settings", "pair_remote", "unpair_remote"}
+
+
+async def test_pairing_saves_the_token(hass: HomeAssistant):
+    """The PIN becomes the pairing key in the entry data; options are untouched."""
+    entry = _pairing_entry(hass)
+    options = dict(entry.options)
+    with _remote() as (request, verify):
+        result = await _options_step(hass, entry, "pair_remote")
+        assert result["step_id"] == "pair_remote"
+        request.assert_not_called()
+
+        result = await hass.config_entries.options.async_configure(result["flow_id"], user_input={})
+        assert result["step_id"] == "pair_pin"
+        request.assert_called_once_with()
+
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={"pin": PIN}
+        )
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "remote_paired"
+    assert entry.data[CONF_REMOTE_TOKEN] == PAIR_TOKEN
+    assert entry.data[CONF_DEVICE_ID] == "living_room"
+    assert entry.data[CONF_TOPIC_PREFIX] == DEFAULT_TOPIC_PREFIX
+    assert entry.options == options
+    verify.assert_called_once_with(PIN)
+
+
+async def test_pairing_strips_the_pin(hass: HomeAssistant):
+    """A PIN pasted with spaces still works."""
+    entry = _pairing_entry(hass)
+    with _remote() as (_request, verify):
+        flow_id = (await hass.config_entries.options.async_init(entry.entry_id))["flow_id"]
+        result = await hass.config_entries.options.async_configure(
+            flow_id, user_input={"next_step_id": "pair_remote"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={"pin": f"  {PIN} \n"}
+        )
+    assert result["reason"] == "remote_paired"
+    verify.assert_called_once_with(PIN)
+
+
+@pytest.mark.parametrize("error,expected", _PAIR_ERRORS)
+async def test_pair_remote_error_reshows_the_form(hass: HomeAssistant, error, expected):
+    """A TV that didn't answer keeps the user on the same form, and a retry works."""
+    entry = _pairing_entry(hass)
+    with _remote(request_pin=[error, None]):
+        flow_id = (await hass.config_entries.options.async_init(entry.entry_id))["flow_id"]
+        result = await hass.config_entries.options.async_configure(
+            flow_id, user_input={"next_step_id": "pair_remote"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+        assert result["type"] == "form"
+        assert result["step_id"] == "pair_remote"
+        assert result["errors"] == {"base": expected}
+
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+    assert result["step_id"] == "pair_pin"
+
+
+@pytest.mark.parametrize("error,expected", _PIN_ERRORS)
+async def test_pair_pin_error_reshows_the_form(hass: HomeAssistant, error, expected):
+    """A rejected PIN keeps the form open, and the next PIN can still pair."""
+    entry = _pairing_entry(hass)
+    with _remote(request_pin=[None], verify_pin=[error, PAIR_TOKEN]):
+        flow_id = (await hass.config_entries.options.async_init(entry.entry_id))["flow_id"]
+        result = await hass.config_entries.options.async_configure(
+            flow_id, user_input={"next_step_id": "pair_remote"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={"pin": PIN}
+        )
+        assert result["type"] == "form"
+        assert result["step_id"] == "pair_pin"
+        assert result["errors"] == {"base": expected}
+
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={"pin": PIN}
+        )
+    assert result["reason"] == "remote_paired"
+    assert entry.data[CONF_REMOTE_TOKEN] == PAIR_TOKEN
+
+
+async def test_pairing_without_an_ip_never_contacts_the_tv(hass: HomeAssistant):
+    """No address means no request; the form only explains what to check."""
+    entry = _pairing_entry(hass)
+    entry.runtime_data.coordinator.data.device_info = {}
+    with _remote() as (request, verify):
+        flow_id = (await hass.config_entries.options.async_init(entry.entry_id))["flow_id"]
+        result = await hass.config_entries.options.async_configure(
+            flow_id, user_input={"next_step_id": "pair_remote"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+    assert result["step_id"] == "pair_remote"
+    assert result["errors"] == {"base": "no_ip"}
+    request.assert_not_called()
+    verify.assert_not_called()
+
+
+async def test_pairing_with_an_unusable_ip_never_contacts_the_tv(hass: HomeAssistant):
+    """The app reports "unknown" when it has no address, and that is not a machine to pair with."""
+    entry = _pairing_entry(hass)
+    entry.runtime_data.coordinator.data.device_info = {"ip": "unknown"}
+    with _remote() as (request, verify):
+        flow_id = (await hass.config_entries.options.async_init(entry.entry_id))["flow_id"]
+        result = await hass.config_entries.options.async_configure(
+            flow_id, user_input={"next_step_id": "pair_remote"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+    assert result["step_id"] == "pair_remote"
+    assert result["errors"] == {"base": "no_ip"}
+    request.assert_not_called()
+    verify.assert_not_called()
+
+
+async def test_pairing_a_loaded_entry_then_sends_with_the_new_token(
+    hass: HomeAssistant,
+    setup_integration,
+    mock_mqtt_subscribe,
+    aioclient_mock: Any,
+):
+    """Pairing a real entry saves the token, reloads the entry, and the next key uses it."""
+    device = json.dumps(
+        {"model": "Fire TV Stick 4K", "fire_os": "7.6.9.0", "ip": TV_HOST, "schema_version": 2}
+    )
+    control_url = f"https://{TV_HOST}:8080/v1/FireTV"
+    aioclient_mock.post(control_url, status=200, json={})
+
+    await mock_mqtt_subscribe.deliver(TOPIC_STATUS, "online")
+    await mock_mqtt_subscribe.deliver(TOPIC_DEVICE, device)
+    await hass.async_block_till_done()
+
+    with _remote():
+        flow_id = (await hass.config_entries.options.async_init(setup_integration.entry_id))["flow_id"]
+        result = await hass.config_entries.options.async_configure(
+            flow_id, user_input={"next_step_id": "pair_remote"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={"pin": PIN}
+        )
+
+    assert result["reason"] == "remote_paired"
+    assert setup_integration.data[CONF_REMOTE_TOKEN] == PAIR_TOKEN
+    await hass.async_block_till_done()
+
+    # The reloaded coordinator hears the app's retained device message again.
+    await mock_mqtt_subscribe.deliver(TOPIC_STATUS, "online")
+    await mock_mqtt_subscribe.deliver(TOPIC_DEVICE, device)
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        "remote",
+        "send_command",
+        {"entity_id": "remote.fire_tv_test_device_remote", "command": ["DPAD_UP"]},
+        blocking=True,
+    )
+
+    method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert method == "POST"
+    assert str(url) == f"{control_url}?action=dpad_up"
+    assert CIMultiDict(headers)["X-Client-Token"] == PAIR_TOKEN
+
+
+async def test_unpairing_removes_only_the_token(hass: HomeAssistant):
+    """Forgetting the key leaves the rest of the entry alone."""
+    entry = _pairing_entry(hass, **{CONF_REMOTE_TOKEN: PAIR_TOKEN})
+    flow_id = (await hass.config_entries.options.async_init(entry.entry_id))["flow_id"]
+    result = await hass.config_entries.options.async_configure(
+        flow_id, user_input={"next_step_id": "unpair_remote"}
+    )
+    assert result["step_id"] == "unpair_remote"
+    result = await hass.config_entries.options.async_configure(result["flow_id"], user_input={})
+    assert result["type"] == "abort"
+    assert result["reason"] == "remote_unpaired"
+    assert CONF_REMOTE_TOKEN not in entry.data
+    assert entry.data == {
+        CONF_DEVICE_ID: "living_room",
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+    }
+    assert entry.options == {CONF_ENABLED_APPS: ["netflix"], CONF_IDLE_TIMEOUT: 5}
+
+
+async def test_reconfigure_keeps_the_pairing_token(hass: HomeAssistant):
+    """Reconfigure saves the entry data, so it must not drop the pairing key."""
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass, **{CONF_REMOTE_TOKEN: PAIR_TOKEN})
+    device = _Device()
+    result = await _reconfigure(hass, entry, {CONF_TOPIC_PREFIX: "newprefix"}, device)
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_REMOTE_TOKEN] == PAIR_TOKEN
+    assert entry.data[CONF_TOPIC_PREFIX] == "newprefix"
+
+
+def test_strings_match_the_translation():
+    """strings.json and translations/en.json carry the same strings."""
+    import json
+    from pathlib import Path
+
+    component = Path(__file__).resolve().parent.parent / "custom_components" / "fire2mqtt"
+    assert json.loads((component / "strings.json").read_text()) == json.loads(
+        (component / "translations" / "en.json").read_text()
+    )
 
 
 # ── reconfigure flow ──────────────────────────────────────────────────────────
@@ -966,6 +1284,9 @@ async def test_options_flow_accepts_rules_override(hass: HomeAssistant, config_e
         config_entry_with_options.entry_id
     )
     result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"next_step_id": "settings"}
+    )
+    result = await hass.config_entries.options.async_configure(
         result["flow_id"],
         user_input={
             CONF_ENABLED_APPS: ["netflix"],
@@ -986,6 +1307,9 @@ async def test_options_flow_rejects_bad_rules_override(hass: HomeAssistant, conf
         config_entry_with_options.entry_id
     )
     result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"next_step_id": "settings"}
+    )
+    result = await hass.config_entries.options.async_configure(
         result["flow_id"],
         user_input={
             CONF_ENABLED_APPS: ["netflix"],
@@ -1002,6 +1326,9 @@ async def test_options_flow_empty_rules_override_omitted(hass: HomeAssistant, co
 
     result = await hass.config_entries.options.async_init(
         config_entry_with_options.entry_id
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"next_step_id": "settings"}
     )
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],

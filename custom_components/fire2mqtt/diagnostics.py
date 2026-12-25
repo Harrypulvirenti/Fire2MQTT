@@ -7,11 +7,11 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import Fire2MqttConfigEntry
-from .const import CONF_BROKER_PASSWORD, CONF_BROKER_USERNAME
+from .const import CONF_BROKER_PASSWORD, CONF_BROKER_USERNAME, CONF_REMOTE_TOKEN
 
 TO_REDACT = {"ip", "mac"}
 # The dedicated broker user saved in Reconfigure lives in the entry data.
-TO_REDACT_ENTRY = {CONF_BROKER_USERNAME, CONF_BROKER_PASSWORD}
+TO_REDACT_ENTRY = {CONF_BROKER_USERNAME, CONF_BROKER_PASSWORD, CONF_REMOTE_TOKEN}
 
 
 async def async_get_config_entry_diagnostics(
