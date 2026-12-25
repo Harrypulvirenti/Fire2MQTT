@@ -144,7 +144,7 @@
     "error": {
       "invalid_rules_override": "The rules override must be a JSON object mapping package names to rule lists.",
       "no_ip": "The Fire TV has not reported its IP address yet. Check that the Fire2MQTT app is running and connected.",
-      "cannot_connect": "The Fire TV did not answer. Check that it is on and on the same network.",
+      "cannot_connect": "The Fire TV did not answer. Check that it is on. If Home Assistant is on a different network or VLAN than the TV, allow TCP ports 8009 and 8080 from Home Assistant to the TV in your firewall.",
       "remote_error": "The Fire TV gave an unexpected answer. Try again.",
       "invalid_pin": "The Fire TV did not accept this PIN. Check it, or close this window and start again for a new one."
     },
