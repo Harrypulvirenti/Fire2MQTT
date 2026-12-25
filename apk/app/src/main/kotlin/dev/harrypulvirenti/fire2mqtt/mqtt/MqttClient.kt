@@ -15,6 +15,7 @@ import org.koin.core.annotation.InjectedParam
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -46,6 +47,8 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
 
     private var client: Mqtt5AsyncClient? = null
     private var onConnected: (() -> Unit)? = null
+    /** Set by [disconnect]: from then on this client must not (re)connect. */
+    @Volatile private var closed = false
     // Bounded so a broker-side retained-storm or runaway publisher can't grow
     // the channel without limit. CommandRouter consumes O(1) per message and the
     // realistic command rate is well under 1/s, so 64 slots is generous; overflow
@@ -62,17 +65,34 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
         onConnected = callback
     }
 
+    /**
+     * One connection attempt; the caller retries until the first success, and only then does
+     * auto-reconnect take over. HiveMQ would otherwise retry a refused login by itself without
+     * ever completing the connect future: this call would block forever, and new settings could
+     * never replace the ones being refused.
+     */
     fun connect(): Boolean {
         var newClient: Mqtt5AsyncClient? = null
+        val connectedOnce = AtomicBoolean(false)
         return try {
             val builder = Mqtt5Client.builder()
                 .identifier(config.clientId)
                 .serverHost(config.host)
                 .serverPort(config.port)
                 .automaticReconnectWithDefaultConfig()
-                .addConnectedListener { onConnected?.invoke() }
+                .addConnectedListener {
+                    connectedOnce.set(true)
+                    // A reconnect already scheduled when disconnect() was called can't be
+                    // cancelled, so drop its connection instead.
+                    if (closed) newClient?.disconnect() else onConnected?.invoke()
+                }
                 .addDisconnectedListener { ctx ->
-                    logger.w { "Disconnected from broker: ${ctx.cause.message}; auto-reconnect armed" }
+                    val reconnect = connectedOnce.get() && !closed
+                    if (!reconnect) ctx.reconnector.reconnect(false)
+                    logger.w {
+                        "Disconnected from broker: ${ctx.cause.message}" +
+                            if (reconnect) "; auto-reconnect armed" else ""
+                    }
                 }
                 .willPublish(
                     Mqtt5WillPublish.builder()
@@ -119,7 +139,9 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
         }
     }
 
+    /** Closes the connection for good, also when it is currently waiting to reconnect. */
     fun disconnect() {
+        closed = true
         client?.disconnectWith()
             ?.sessionExpiryInterval(0)
             ?.send()
