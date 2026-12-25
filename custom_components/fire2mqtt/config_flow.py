@@ -9,9 +9,16 @@ import re
 import voluptuous as vol
 
 from homeassistant.components import mqtt
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntryState,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import section
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -31,6 +38,7 @@ from .const import (
     CONF_BROKER_PASSWORD,
     CONF_BROKER_PORT,
     CONF_BROKER_USERNAME,
+    CONF_CUSTOM_MQTT_USER,
     CONF_DEVICE_ID,
     CONF_ENABLED_APPS,
     CONF_FIRE_TV_IP,
@@ -73,6 +81,23 @@ _LOCAL_ONLY_HOSTS = frozenset(
         "homeassistant.local",
     }
 )
+
+
+# How long to wait for the app's retained status message.
+_STATUS_TIMEOUT = 4.0
+# How long Reconfigure waits for the app to reconnect after re-provisioning.
+_RECONFIGURE_ONLINE_TIMEOUT = 15.0
+# How long it must then stay online, see _async_reprovision.
+_RECONFIGURE_SETTLE = 2.0
+
+
+def _device_ip(entry) -> str | None:
+    """The IP the device last reported on ``state/device``; None if the entry isn't loaded
+    or the device never reported one."""
+    try:
+        return entry.runtime_data.coordinator.data.device_info.get("ip") or None
+    except AttributeError:
+        return None
 
 
 async def _mqtt_broker_defaults(hass) -> dict:
@@ -230,33 +255,214 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict | None = None
     ) -> ConfigFlowResult:
-        """Allow changing the MQTT topic prefix without removing the device."""
+        """Change the topic prefix and the optional dedicated broker user, then re-provision.
+
+        The device is re-provisioned over ADB on save, so both changes reach the app at once.
+        The login is saved even when that fails (the device may be off), and the next
+        Re-provision pushes it. The prefix is saved only once the app is seen using it.
+        """
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
+        saved_username = entry.data.get(CONF_BROKER_USERNAME, "")
+        typed_username = saved_username
 
         if user_input is not None:
             prefix = user_input[CONF_TOPIC_PREFIX]
+            # Without the section the saved login stays; an empty username in it clears the login.
+            custom = user_input.get(
+                CONF_CUSTOM_MQTT_USER, {CONF_BROKER_USERNAME: saved_username}
+            )
+            typed_username = custom.get(CONF_BROKER_USERNAME, "").strip()
+            typed_password = custom.get(CONF_BROKER_PASSWORD, "")
             if not _PREFIX_RE.match(prefix):
                 errors[CONF_TOPIC_PREFIX] = "invalid_topic_prefix"
+            elif not typed_username and typed_password:
+                errors["base"] = "username_required"
+            elif typed_username and not typed_password and typed_username != saved_username:
+                errors["base"] = "password_required"
             else:
-                return self.async_update_reload_and_abort(
-                    entry,
-                    data_updates={CONF_TOPIC_PREFIX: prefix},
-                )
+                data = dict(entry.data)
+                if typed_username:
+                    data[CONF_BROKER_USERNAME] = typed_username
+                    if typed_password:  # empty keeps the saved password for the same user
+                        data[CONF_BROKER_PASSWORD] = typed_password
+                else:
+                    data.pop(CONF_BROKER_USERNAME, None)
+                    data.pop(CONF_BROKER_PASSWORD, None)
+                try:
+                    reason, placeholders = await self._async_reprovision(
+                        _device_ip(entry),
+                        {**data, CONF_TOPIC_PREFIX: prefix},
+                        # Going back to HA's login means going back to HA's broker too.
+                        keep_address=not (saved_username and not typed_username),
+                    )
+                    if prefix != data.get(CONF_TOPIC_PREFIX, DEFAULT_TOPIC_PREFIX):
+                        # HA learns the device's IP from what the app publishes under the
+                        # prefix. Listening on one the app isn't known to use would lose the
+                        # IP, and with it Re-provision and Reconfigure.
+                        if reason == "reconfigure_not_online":
+                            reason = "reconfigure_prefix_not_confirmed"
+                        elif reason == "reconfigure_not_provisioned":
+                            # The app may have been set by hand (no ADB needed), or the
+                            # prefix typed wrong here at setup.
+                            reason = (
+                                "reconfigure_prefix_only"
+                                if await self._async_app_uses(prefix, data[CONF_DEVICE_ID])
+                                else "reconfigure_prefix_not_changed"
+                            )
+                        if reason in ("reconfigure_successful", "reconfigure_prefix_only"):
+                            data[CONF_TOPIC_PREFIX] = prefix
+                finally:
+                    # Saved once, since every save reloads a loaded entry. In a finally, so HA
+                    # never forgets a login the app may hold, e.g. if HA stops while waiting.
+                    self.hass.config_entries.async_update_entry(entry, data=data)
+                if entry.state is not ConfigEntryState.LOADED:
+                    # A loaded entry is reloaded by its update listener when saved.
+                    self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                return self.async_abort(reason=reason, description_placeholders=placeholders)
 
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=vol.Schema({
                 vol.Required(
                     CONF_TOPIC_PREFIX,
-                    default=entry.data.get(CONF_TOPIC_PREFIX, DEFAULT_TOPIC_PREFIX),
+                    default=(user_input or entry.data).get(CONF_TOPIC_PREFIX, DEFAULT_TOPIC_PREFIX),
                 ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                vol.Optional(CONF_CUSTOM_MQTT_USER): section(
+                    vol.Schema({
+                        # suggested_value, not default: a default would come back when the
+                        # field is cleared, so the custom user could never be removed.
+                        vol.Optional(
+                            CONF_BROKER_USERNAME,
+                            description={"suggested_value": typed_username or None},
+                        ): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.TEXT, autocomplete="off")
+                        ),
+                        # The saved password is never sent back to the browser.
+                        vol.Optional(
+                            CONF_BROKER_PASSWORD,
+                            description={"suggested_value": None},
+                        ): TextSelector(
+                            TextSelectorConfig(
+                                type=TextSelectorType.PASSWORD, autocomplete="new-password"
+                            )
+                        ),
+                    }),
+                    {"collapsed": not typed_username},
+                ),
             }),
             errors=errors,
             description_placeholders={
                 CONF_DEVICE_ID: entry.data[CONF_DEVICE_ID],
             },
         )
+
+    async def _async_reprovision(
+        self, host: str | None, data: dict, keep_address: bool
+    ) -> tuple[str, dict[str, str]]:
+        """Push ``data``'s settings to the device over ADB and wait for the app to reconnect.
+
+        ``keep_address``: the app may reach the broker on another address than HA does, over
+        TLS, or use another broker, so its address is left alone. HA's own login is then not
+        sent either.
+
+        Returns the abort reason and its placeholders: ``reconfigure_successful`` once the app
+        published a live ``online`` on its status topic after the settings were sent (proof it
+        connected with them), ``reconfigure_not_online`` if it didn't in time, or
+        ``reconfigure_not_provisioned`` if nothing could be pushed.
+        """
+        # Imported here so the adb_shell dependency only loads when provisioning is used.
+        from .adb_provision import (
+            ProvisionError,
+            async_provision,
+            async_recovery_broker_config,
+            saved_broker_credentials,
+        )
+
+        device_id = data[CONF_DEVICE_ID]
+        prefix = data[CONF_TOPIC_PREFIX]
+        if not host:
+            return "reconfigure_not_provisioned", {
+                "detail": "The device hasn't reported its IP address to Home Assistant yet."
+            }
+        config = await async_recovery_broker_config(
+            self.hass, device_id, prefix, credentials=saved_broker_credentials(data)
+        )
+        if config is None:
+            return "reconfigure_not_provisioned", {
+                "detail": "No MQTT broker is configured in Home Assistant."
+            }
+
+        online = asyncio.Event()
+        sent = False
+
+        @callback
+        def _on_launch() -> None:
+            nonlocal sent
+            sent = True
+
+        @callback
+        def _on_status(msg: mqtt.ReceiveMessage) -> None:
+            # Neither the retained copy delivered on subscribe nor the app reconnecting while
+            # ADB is still preparing says anything about the settings being sent.
+            if not sent or msg.retain:
+                return
+            if msg.payload.strip().lower() == "online":
+                online.set()
+            else:
+                online.clear()
+
+        try:
+            unsub = await mqtt.async_subscribe(
+                self.hass, TOPIC_STATUS.format(prefix=prefix, device_id=device_id), _on_status
+            )
+        except HomeAssistantError as err:  # e.g. the MQTT integration is disabled
+            return "reconfigure_not_provisioned", {"detail": str(err)}
+        try:
+            try:
+                await async_provision(
+                    self.hass,
+                    host,
+                    config,
+                    ADB_PORT,
+                    on_launch=_on_launch,
+                    keep_address=keep_address,
+                )
+            except ProvisionError as err:
+                return "reconfigure_not_provisioned", {"detail": str(err)}
+            except Exception as err:  # noqa: BLE001 — the entry must still be saved
+                # Only the ADB connect step maps errors to ProvisionError; a device that drops
+                # off later (e.g. during a shell command) raises adb-shell or OS errors.
+                _LOGGER.warning("Fire2MQTT: re-provisioning during reconfigure failed", exc_info=True)
+                if not sent:
+                    return "reconfigure_not_provisioned", {
+                        "detail": str(err) or type(err).__name__
+                    }
+                # The app may have the settings; whether it comes online decides.
+            deadline = self.hass.loop.time() + _RECONFIGURE_ONLINE_TIMEOUT
+            try:
+                while True:
+                    await asyncio.wait_for(online.wait(), deadline - self.hass.loop.time())
+                    # Launching an app that wasn't running can restart its service with the old
+                    # login first; it goes offline again once it applies the new settings.
+                    await asyncio.sleep(_RECONFIGURE_SETTLE)
+                    if online.is_set():
+                        break
+            except asyncio.TimeoutError:
+                return "reconfigure_not_online", {
+                    "seconds": str(int(_RECONFIGURE_ONLINE_TIMEOUT))
+                }
+            return "reconfigure_successful", {}
+        finally:
+            unsub()
+
+    async def _async_app_uses(self, prefix: str, device_id: str) -> bool:
+        """Whether the app is online under ``prefix``. An "offline" doesn't count: it may be
+        left over from a prefix the app no longer uses."""
+        try:
+            return await self._check_apk_reachable(prefix, device_id)
+        except HomeAssistantError:  # MQTT isn't available
+            return False
 
     async def _check_apk_reachable(self, prefix: str, device_id: str) -> bool:
         """Subscribe to LWT topic for up to 4 seconds; return True if 'online' received."""
@@ -270,7 +476,7 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
 
         unsub = await mqtt.async_subscribe(self.hass, topic, _on_status)
         try:
-            return await asyncio.wait_for(asyncio.shield(result), timeout=4.0)
+            return await asyncio.wait_for(asyncio.shield(result), timeout=_STATUS_TIMEOUT)
         except asyncio.TimeoutError:
             return False
         finally:

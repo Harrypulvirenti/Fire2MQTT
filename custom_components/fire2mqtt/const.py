@@ -19,6 +19,10 @@ CONF_BROKER_PORT = "broker_port"
 CONF_BROKER_USERNAME = "broker_username"
 CONF_BROKER_PASSWORD = "broker_password"
 CONF_USE_TLS = "use_tls"
+# Reconfigure's collapsible section for an optional dedicated broker user. When one is set, its
+# username/password are kept in the entry data (under the two keys above) and re-sent on every
+# re-provision instead of Home Assistant's own MQTT login.
+CONF_CUSTOM_MQTT_USER = "custom_mqtt_user"
 
 DEFAULT_BROKER_PORT = 1883
 DEFAULT_BROKER_PORT_TLS = 8883

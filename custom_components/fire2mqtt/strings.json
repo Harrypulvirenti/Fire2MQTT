@@ -36,9 +36,23 @@
       },
       "reconfigure": {
         "title": "Reconfigure Fire TV / Android TV device",
-        "description": "Change the MQTT topic prefix for device `{device_id}`. The prefix must match the one configured in the Fire2MQTT APK.",
+        "description": "Change the MQTT topic prefix or the MQTT user for device `{device_id}`. Saving re-provisions the device over ADB, so the Fire2MQTT app gets the new settings right away.",
         "data": {
           "topic_prefix": "MQTT topic prefix"
+        },
+        "sections": {
+          "custom_mqtt_user": {
+            "name": "Custom MQTT user (optional)",
+            "description": "Leave empty to use Home Assistant's own MQTT login (default). Fill in to give the Fire2MQTT app on this device its own broker user, for example one limited to its own topics. It's kept and re-sent whenever Home Assistant re-provisions the app. To go back to Home Assistant's login and broker address, clear the username.",
+            "data": {
+              "broker_username": "Username",
+              "broker_password": "Password"
+            },
+            "data_description": {
+              "broker_username": "Empty: Home Assistant's own MQTT login is used.",
+              "broker_password": "Leave empty to keep the saved password for this username."
+            }
+          }
         }
       },
       "provision_adb": {
@@ -75,12 +89,19 @@
       "grant_failed": "WRITE_SECURE_SETTINGS could not be granted on this Fire OS build. You'll need to enable permissions manually.",
       "download_failed": "Could not download the APK from GitHub releases. {detail}",
       "no_apk_asset": "The latest GitHub release has no APK attached.",
+      "username_required": "Enter a username for the custom MQTT user, or clear the password to use Home Assistant's own MQTT login.",
+      "password_required": "Enter the password for this MQTT user.",
       "launch_failed": "The app is installed, but the device refused to start it with the broker settings. Update the app and try again."
     },
     "abort": {
       "mqtt_not_configured": "The MQTT integration must be configured before setting up Fire2MQTT.",
       "already_configured": "This device ID is already configured.",
-      "reconfigure_successful": "Reconfiguration was successful."
+      "reconfigure_successful": "Saved. The Fire2MQTT app on the device reconnected with the new settings.",
+      "reconfigure_not_provisioned": "Saved, but the device couldn't be reached over ADB, so the Fire2MQTT app wasn't updated. Turn the device on and press Re-provision. {detail}",
+      "reconfigure_not_online": "Saved and sent to the device, but the Fire2MQTT app didn't reconnect within {seconds} seconds. If you changed the MQTT user, check the username and password, then open Reconfigure again.",
+      "reconfigure_prefix_not_changed": "Your other changes were saved, but the topic prefix was not changed, because the new one couldn't be sent to the device ({detail}). Fix that, or set the new prefix in the app first and keep the device on, then change it here again.",
+      "reconfigure_prefix_not_confirmed": "The new settings were sent to the device, but the Fire2MQTT app didn't reconnect within {seconds} seconds, so Home Assistant kept the old topic prefix. The app may already be using the new one. If you changed the MQTT user, check the username and password. Then open Reconfigure and save the new prefix again to bring them back in sync.",
+      "reconfigure_prefix_only": "Saved. The Fire2MQTT app on the device already uses this topic prefix, but nothing was sent to it ({detail}). If you also changed the MQTT user, press Re-provision once the device can be reached over ADB."
     }
   },
   "options": {

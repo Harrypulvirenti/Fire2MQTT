@@ -19,8 +19,10 @@ import logging
 import os
 import shlex
 import tempfile
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -29,6 +31,8 @@ from homeassistant.loader import async_get_integration
 from .const import (
     ADB_KEY_FILENAME,
     ADB_PORT,
+    CONF_BROKER_PASSWORD,
+    CONF_BROKER_USERNAME,
     DOMAIN,
     EXTRA_BROKER_HOST,
     EXTRA_BROKER_PASSWORD,
@@ -92,6 +96,10 @@ class BrokerConfig:
     device_id: str
     topic_prefix: str
     use_tls: bool
+    # Whether the login belongs to the broker at ``host``, like the one HA's MQTT integration
+    # uses. Such a login is never sent without the address. False for the custom MQTT user,
+    # which is meant for whatever broker the app uses.
+    login_needs_address: bool = True
 
 
 @dataclass
@@ -102,22 +110,33 @@ class ProvisionResult:
     notes: list[str] = field(default_factory=list)
 
 
-def _build_launch_cmd(component: str, config: BrokerConfig) -> str:
+def _build_launch_cmd(component: str, config: BrokerConfig, with_address: bool = True) -> str:
     """Build the ``am start`` command that launches the app with broker config as extras.
 
     Every value is ``shlex.quote``d because passwords may contain spaces or shell
     metacharacters. All extras are passed as strings (``--es``); the app parses them
     (see the APK's ProvisioningExtras). Pure + side-effect free so it's unit-testable.
+    ``with_address=False`` leaves out where the broker is, and with it a login that belongs to
+    that broker: the app may use another one, which must not receive it. The app keeps what it
+    has for any missing extra.
     """
     extras = {
-        EXTRA_BROKER_HOST: config.host,
-        EXTRA_BROKER_PORT: str(config.port),
-        EXTRA_BROKER_USERNAME: config.username,
-        EXTRA_BROKER_PASSWORD: config.password,
         EXTRA_TOPIC_PREFIX: config.topic_prefix,
         EXTRA_DEVICE_ID: config.device_id,
-        EXTRA_USE_TLS: "true" if config.use_tls else "false",
     }
+    if with_address or not config.login_needs_address:
+        extras = {
+            EXTRA_BROKER_USERNAME: config.username,
+            EXTRA_BROKER_PASSWORD: config.password,
+            **extras,
+        }
+    if with_address:
+        extras = {
+            EXTRA_BROKER_HOST: config.host,
+            EXTRA_BROKER_PORT: str(config.port),
+            EXTRA_USE_TLS: "true" if config.use_tls else "false",
+            **extras,
+        }
     parts = ["am", "start", "-n", component]
     for key, value in extras.items():
         parts += ["--es", key, shlex.quote(value)]
@@ -147,15 +166,21 @@ async def _async_send_launch(device, command: str) -> str:
         _LAUNCH_CONTEXT.reset(token)
 
 
-async def _async_launch_with_config(device, config: BrokerConfig) -> None:
+async def _async_launch_with_config(
+    device, config: BrokerConfig, with_address: bool = True
+) -> None:
     """Launch the app through its adb-only entry, handing it the broker config.
 
     ``am start`` reports failure only in its output, so a refused launch would otherwise pass
     as success with nothing pushed. Raises :class:`ProvisionError`.
     """
-    out = await _async_send_launch(device, _build_launch_cmd(FIRE2MQTT_PROVISION_COMPONENT, config))
+    out = await _async_send_launch(
+        device, _build_launch_cmd(FIRE2MQTT_PROVISION_COMPONENT, config, with_address)
+    )
     if "does not exist" in out:  # APK up to 0.9.0
-        out = await _async_send_launch(device, _build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, config))
+        out = await _async_send_launch(
+            device, _build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, config, with_address)
+        )
     if "Permission Denial" in out or "does not exist" in out:
         # Not the raw output: it may echo the command, which carries the password.
         raise ProvisionError("launch_failed", "The device refused to start the Fire2MQTT app")
@@ -349,8 +374,16 @@ async def async_provision(
     host: str,
     config: BrokerConfig,
     port: int = ADB_PORT,
+    on_launch: Callable[[], None] | None = None,
+    keep_address: bool = False,
 ) -> ProvisionResult:
-    """Install + grant + launch (with broker config) over ADB. Raises :class:`ProvisionError`."""
+    """Install + grant + launch (with broker config) over ADB. Raises :class:`ProvisionError`.
+
+    ``on_launch`` is called right before the config is sent: until then, the app can only be
+    connected with its old settings. ``keep_address`` leaves an app that was already installed
+    on the broker address, port and TLS setting it has, and on its login unless ``config`` has
+    a custom one (see ``BrokerConfig.login_needs_address``).
+    """
     device = await _async_connect_device(hass, host, port)
 
     result = ProvisionResult()
@@ -377,21 +410,38 @@ async def async_provision(
         await _async_grant_usage_access(device)
         # Launch with the broker config as intent extras so the app stores it without the
         # user typing anything on the TV; this also runs SecureSettingsManager.ensureAllEnabled().
-        await _async_launch_with_config(device, config)
+        if on_launch is not None:
+            on_launch()
+        await _async_launch_with_config(
+            device, config, with_address=result.installed or not keep_address
+        )
         result.launched = True
         return result
     finally:
         await device.close()
 
 
+def saved_broker_credentials(data: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The dedicated broker user saved in Reconfigure, as ``(username, password)``, or None."""
+    username = data.get(CONF_BROKER_USERNAME)
+    if not username:
+        return None
+    return username, data.get(CONF_BROKER_PASSWORD, "")
+
+
 async def async_recovery_broker_config(
-    hass: HomeAssistant, device_id: str, topic_prefix: str
+    hass: HomeAssistant,
+    device_id: str,
+    topic_prefix: str,
+    credentials: tuple[str, str] | None = None,
 ) -> "BrokerConfig | None":
     """Rebuild a :class:`BrokerConfig` from HA's MQTT integration plus the given ids.
 
     Lets the integration re-push broker settings over ADB (update self-heal, manual
-    re-provision) using the same credentials HA already uses — no retyping, no stale
-    hand-entered values. Returns ``None`` when no MQTT broker is configured in HA.
+    re-provision, reconfigure) without retyping. The broker address always comes from HA's
+    MQTT integration; the login does too, unless ``credentials`` (the dedicated broker user
+    saved in Reconfigure, see :func:`saved_broker_credentials`) is given. Returns ``None``
+    when no MQTT broker is configured in HA.
     """
     from .config_flow import _mqtt_broker_defaults
     from .const import (
@@ -410,11 +460,12 @@ async def async_recovery_broker_config(
     return BrokerConfig(
         host=host,
         port=port,
-        username=defaults.get(CONF_BROKER_USERNAME, ""),
-        password=defaults.get(CONF_BROKER_PASSWORD, ""),
+        username=credentials[0] if credentials else defaults.get(CONF_BROKER_USERNAME, ""),
+        password=credentials[1] if credentials else defaults.get(CONF_BROKER_PASSWORD, ""),
         device_id=device_id,
         topic_prefix=topic_prefix,
         use_tls=port == 8883,
+        login_needs_address=credentials is None,
     )
 
 
