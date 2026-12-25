@@ -38,6 +38,7 @@ from .const import (
     EXTRA_USE_TLS,
     FIRE2MQTT_LAUNCH_COMPONENT,
     FIRE2MQTT_PACKAGE,
+    FIRE2MQTT_PROVISION_COMPONENT,
     GITHUB_LATEST_RELEASE_URL,
     GITHUB_RELEASE_BY_TAG_URL,
 )
@@ -120,6 +121,20 @@ def _build_launch_cmd(component: str, config: BrokerConfig) -> str:
     for key, value in extras.items():
         parts += ["--es", key, shlex.quote(value)]
     return " ".join(parts)
+
+
+async def _async_launch_with_config(device, config: BrokerConfig) -> None:
+    """Launch the app through its adb-only entry, handing it the broker config.
+
+    ``am start`` reports failure only in its output, so a refused launch would otherwise pass
+    as success with nothing pushed. Raises :class:`ProvisionError`.
+    """
+    out = await device.shell(_build_launch_cmd(FIRE2MQTT_PROVISION_COMPONENT, config))
+    if "does not exist" in out:  # APK up to 0.9.0
+        out = await device.shell(_build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, config))
+    if "Permission Denial" in out or "does not exist" in out:
+        # Not the raw output: it may echo the command, which carries the password.
+        raise ProvisionError("launch_failed", "The device refused to start the Fire2MQTT app")
 
 
 async def _async_bind_notification_listener(device) -> None:
@@ -300,7 +315,7 @@ async def async_update_apk(
             await device.shell(f"pm grant {FIRE2MQTT_PACKAGE} {_WRITE_SECURE_SETTINGS}")
             await _async_bind_notification_listener(device)
             await _async_grant_usage_access(device)
-            await device.shell(_build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, recovery_config))
+            await _async_launch_with_config(device, recovery_config)
     finally:
         await device.close()
 
@@ -338,7 +353,7 @@ async def async_provision(
         await _async_grant_usage_access(device)
         # Launch with the broker config as intent extras so the app stores it without the
         # user typing anything on the TV; this also runs SecureSettingsManager.ensureAllEnabled().
-        await device.shell(_build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, config))
+        await _async_launch_with_config(device, config)
         result.launched = True
         return result
     finally:
