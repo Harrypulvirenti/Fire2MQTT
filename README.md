@@ -4,13 +4,13 @@
 
 <h1 align="center">Fire2MQTT</h1>
 
-<p align="center"><strong>Real-time Fire TV Stick integration for Home Assistant via MQTT.</strong></p>
+<p align="center"><strong>Real-time Fire TV and Google TV for Home Assistant, via MQTT.</strong></p>
 
 <p align="center">
-  No more polling ADB every 5 seconds. A sideloaded APK on your Fire Stick publishes
+  No more polling ADB every 5 seconds. A sideloaded APK on your TV device publishes
   state changes via MQTT the moment they happen; a Home Assistant integration
-  subscribes and exposes proper entities. The integration also installs and updates
-  the APK for you over ADB, so setup is a single config flow.
+  subscribes and exposes proper entities. The integration can also install and update
+  the APK for you over ADB, so on Fire TV setup is a single config flow.
 </p>
 
 <p align="center">
@@ -32,12 +32,27 @@
 </p>
 
 > **Early-stage project, help wanted.** Fire2MQTT works well on the devices it's been
-> tested on, but it hasn't been exercised across the full range of Fire TV models, Fire OS
+> tested on, but it hasn't been exercised across the full range of Fire TV and Google TV models, OS
 > versions, and app builds yet. Some curated app rules, ADB provisioning paths, and
 > recovery flows are lightly tested. If you hit a bug, an app that doesn't detect state
-> correctly, or a Fire TV model that behaves differently, please [open an
+> correctly, or a device that behaves differently, please [open an
 > issue](https://github.com/Harrypulvirenti/Fire2MQTT/issues) or a PR. Testing on more
 > devices and contributions are very welcome.
+
+---
+
+## Supported devices
+
+| | Fire TV | Google TV |
+|---|---|---|
+| Status | Supported (Fire OS 6 and newer) | Supported, with limits |
+| Tested on | Several Fire TV Sticks | Google TV Streamer, Chromecast with Google TV 4K |
+| Current app, titles, playback state | Yes | Yes. On slower devices, see [App detection](#app-detection-on-the-tv-apk-setting) |
+| Launching apps, play, pause, stop | Yes | Yes |
+| Home and arrow keys | Home works. Arrows and OK need [remote pairing](#pairing-the-fire-tv-remote) on Fire OS 8 and older | Yes, through the app |
+| Automatic install and updates over ADB | Yes | Only after `adb tcpip 5555`, again after every reboot |
+
+Other Android TV devices may work, but nobody has reported testing one yet. Some apps behave differently from others: Jellyfin on Google TV, for example, ignores play and pause commands.
 
 ---
 
@@ -129,19 +144,16 @@ or contribute an app.
 
 ## Prerequisites
 
-- **Fire TV Stick** running Android 7.1+ (Fire OS 6 and newer)
+- **A Fire TV** with Fire OS 6 or newer (Android 7.1+), **or a Google TV device**
 - **ADB debugging enabled** on the stick: Settings → My Fire TV → Developer Options → ADB Debugging ON
 - **MQTT broker**, e.g. the [Mosquitto broker add-on](https://github.com/home-assistant/addons/tree/master/mosquitto). Fire2MQTT does not run its own broker.
 - **Home Assistant ≥ 2024.12** with the [MQTT integration](https://www.home-assistant.io/integrations/mqtt/) already configured
 - **An existing broker username/password**: the Fire TV app connects directly to the broker; HA cannot create broker accounts for you
 
-> **Google TV / Android TV (early support).** The app has been tested on a Google TV
-> Streamer (Android 14) and most things work, but some don't yet. App detection, titles,
-> pause, launching apps, and remote keys all work. Play, stop and volume state don't work
-> reliably yet ([#41](https://github.com/Harrypulvirenti/Fire2MQTT/issues/41)). Android
-> 11+ has no classic network ADB, so before you use **Install automatically over ADB** or
-> **Re-provision**, pair a computer via *Wireless debugging* and run `adb tcpip 5555` once.
-> This setting resets on every reboot.
+> **Google TV.** Android 11+ has no classic network ADB, so before you use **Install
+> automatically over ADB** or **Re-provision**, pair a computer via *Wireless debugging*
+> and run `adb tcpip 5555` once. This setting resets on every reboot. Or install the app
+> [by hand](docs/installing-apk.md).
 
 ---
 
