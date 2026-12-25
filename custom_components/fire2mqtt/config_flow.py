@@ -45,6 +45,7 @@ from .const import (
     CONF_IDLE_TIMEOUT,
     CONF_STATE_DETECTION_RULES_OVERRIDE,
     CONF_TOPIC_PREFIX,
+    CONF_REMOTE_TOKEN,
     CONF_USE_TLS,
     DEFAULT_BROKER_PORT,
     DEFAULT_IDLE_TIMEOUT,
@@ -53,6 +54,12 @@ from .const import (
     TOPIC_STATUS,
 )
 from .data.apps import CURATED_APPS
+from .network_remote import (
+    FireTvNetworkRemote,
+    NetworkRemoteAuthError,
+    NetworkRemoteError,
+    NetworkRemoteUnreachable,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -640,7 +647,87 @@ def _validate_rules_override(raw: str) -> dict:
 
 
 class Fire2MqttOptionsFlow(OptionsFlow):
+    def __init__(self) -> None:
+        # Kept between the two pairing steps: the client holds no secret until the PIN is
+        # verified, and the token is only ever written to the entry data.
+        self._remote: FireTvNetworkRemote | None = None
+
     async def async_step_init(self, user_input: dict | None = None) -> ConfigFlowResult:
+        """Menu: the settings form, plus pairing while a remote can be paired or forgotten."""
+        menu_options = ["settings", "pair_remote"]
+        if self.config_entry.data.get(CONF_REMOTE_TOKEN):
+            menu_options.append("unpair_remote")
+        return self.async_show_menu(step_id="init", menu_options=menu_options)
+
+    async def async_step_pair_remote(self, user_input: dict | None = None) -> ConfigFlowResult:
+        """Ask the TV to show a pairing PIN, then collect it."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            host = _device_ip(self.config_entry)
+            if host is None:
+                errors["base"] = "no_ip"
+            else:
+                # No token yet: this is what pairing starts from.
+                self._remote = FireTvNetworkRemote(self.hass, host)
+                try:
+                    await self._remote.async_request_pin()
+                except NetworkRemoteUnreachable:
+                    errors["base"] = "cannot_connect"
+                except NetworkRemoteError:
+                    errors["base"] = "remote_error"
+                else:
+                    return await self.async_step_pair_pin()
+
+        return self.async_show_form(
+            step_id="pair_remote",
+            data_schema=vol.Schema({}),
+            errors=errors,
+        )
+
+    async def async_step_pair_pin(self, user_input: dict | None = None) -> ConfigFlowResult:
+        """Trade the PIN shown on the TV for a pairing key, and save it."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            try:
+                token = await self._remote.async_verify_pin(user_input["pin"].strip())
+            except NetworkRemoteAuthError:
+                errors["base"] = "invalid_pin"
+            except NetworkRemoteUnreachable:
+                errors["base"] = "cannot_connect"
+            except NetworkRemoteError:
+                errors["base"] = "remote_error"
+            else:
+                # The entry's update listener reloads it, so nothing is reloaded here.
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry,
+                    data={**self.config_entry.data, CONF_REMOTE_TOKEN: token},
+                )
+                return self.async_abort(reason="remote_paired")
+
+        return self.async_show_form(
+            step_id="pair_pin",
+            data_schema=vol.Schema({
+                vol.Required("pin"): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            }),
+            errors=errors,
+        )
+
+    async def async_step_unpair_remote(self, user_input: dict | None = None) -> ConfigFlowResult:
+        """Forget the pairing key; every key then goes through the app again."""
+        if user_input is not None:
+            data = dict(self.config_entry.data)
+            data.pop(CONF_REMOTE_TOKEN, None)
+            self.hass.config_entries.async_update_entry(self.config_entry, data=data)
+            return self.async_abort(reason="remote_unpaired")
+
+        return self.async_show_form(
+            step_id="unpair_remote",
+            data_schema=vol.Schema({}),
+        )
+
+    async def async_step_settings(self, user_input: dict | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
 
         if user_input is not None:
@@ -687,4 +774,4 @@ class Fire2MqttOptionsFlow(OptionsFlow):
             ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT, multiline=True)),
         })
 
-        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
+        return self.async_show_form(step_id="settings", data_schema=schema, errors=errors)

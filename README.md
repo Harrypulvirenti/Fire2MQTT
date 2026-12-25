@@ -86,7 +86,7 @@ a MediaSession, so they still appear as "playing" in HA.
 | `media_player.<device>` | Media Player | Playback state (playing/paused/idle/off), title, position, source select, volume, turn on/off |
 | `select.<device>_app_launcher` | Select | Choose which curated app to launch (populated from installed apps on your stick) |
 | `button.<device>_launch_app` | Button | Launch the app selected above |
-| `remote.<device>` | Remote | Key events: HOME, BACK, DPAD_*, MEDIA_*, VOLUME_*, MUTE; turn on/off mirrors screen state |
+| `remote.<device>` | Remote | Key events: HOME, BACK, MENU, DPAD_UP/DOWN/LEFT/RIGHT/CENTER, MEDIA_*, VOLUME_*, MUTE; state mirrors the screen. Arrows and OK need [remote pairing](#pairing-the-fire-tv-remote) on Fire OS 8 and older |
 | `binary_sensor.<device>_playing` | Binary Sensor (running) | True while actively playing |
 | `binary_sensor.<device>_screen` | Binary Sensor (power) | Screen on/off |
 | `binary_sensor.<device>_connectivity` | Binary Sensor (connectivity) | APK online/offline; always available even when device is offline |
@@ -196,16 +196,49 @@ Then open the app on the Fire TV and enter your broker address, username/passwor
 
 ## Configuration options
 
-After setup, open **Configure** on the integration to adjust:
+After setup, open **Configure** on the integration. **Settings** has:
 
 - **Enabled apps**: choose which of the 16 curated apps appear in the source list and get launch buttons. Useful if you want fewer entities or don't have certain apps installed.
 - **Idle timeout** (1–120 min, default 10 min): how long the stick can sit on the home screen launcher before the media player state switches from `idle` to `off`.
 - **State detection rules override**: advanced option to supply a custom JSON ruleset that overrides or extends the built-in playback state detection for a specific app.
-- **Reconfigure**: update the MQTT topic prefix, or set a **custom MQTT user** for the app, without removing and re-adding the device. Saving re-provisions the device over ADB and waits for the app to reconnect, so you see right away whether the new settings work. The app keeps its own broker address, TLS setting and login, unless you set or clear a custom user. Without ADB, set the topic prefix in the app first, then enter the same one here while the device is on.
+
+**Pair remote** and **Unpair remote** are in the same menu, see [Pairing the Fire TV remote](#pairing-the-fire-tv-remote).
+
+**Reconfigure**, in the integration's three-dot menu: update the MQTT topic prefix, or set a **custom MQTT user** for the app, without removing and re-adding the device. Saving re-provisions the device over ADB and waits for the app to reconnect, so you see right away whether the new settings work. The app keeps its own broker address, TLS setting and login, unless you set or clear a custom user. Without ADB, set the topic prefix in the app first, then enter the same one here while the device is on.
 
 ### Using a dedicated MQTT user
 
 By default the app logs in with Home Assistant's own MQTT login, which usually has full access to the broker. To limit what the device can do, create a broker user for it (for example one allowed only its own topic prefix, `fire2mqtt/#` by default), then enter it under **Reconfigure → Custom MQTT user**. Home Assistant keeps it and re-sends it on every re-provision (the Re-provision button, and the signing-key self-heal) instead of its own login. Clear the username to go back to Home Assistant's login. That also sends Home Assistant's broker address, so its login never goes to a different broker.
+
+### Pairing the Fire TV remote
+
+Pairing is optional. A sideloaded app cannot press the arrows or OK on Fire OS 8 and older.
+Once paired, Home Assistant sends arrows, OK, Back, Home and Menu straight to the Fire TV over the
+local network. Media and volume keys keep going through the app. Without pairing, nothing changes.
+
+To pair:
+
+1. Turn the TV on.
+2. Open **Configure** on the integration, choose **Pair remote**, and submit.
+3. Type the PIN the TV shows.
+
+```yaml
+action: remote.send_command
+target:
+  entity_id: remote.living_room_fire_tv_remote
+data:
+  command:
+    - DPAD_DOWN
+    - DPAD_CENTER
+```
+
+After the TV has been idle, the first key can take a few seconds: its remote service is woken first.
+If the TV cannot be reached, Home and Back go through the app and the other keys show an error.
+
+Limits: it uses the same interface Amazon's own phone remote apps use, which Amazon does not
+document, so an update could break it. It works on Fire TV, not Google TV. The pairing key is
+stored in Home Assistant and hidden in diagnostics. The TV serves a self-signed certificate that
+Home Assistant does not verify, so pair only on a network you trust.
 
 ### App detection on the TV (APK setting)
 
