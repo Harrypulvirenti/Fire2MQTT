@@ -30,7 +30,12 @@ from .const import (
     TOPIC_CMD_VOLUME,
 )
 from .mqtt_bus import MqttBus
-from .network_remote import FireTvNetworkRemote, NetworkRemoteAuthError, NetworkRemoteUnreachable
+from .network_remote import (
+    FireTvNetworkRemote,
+    NetworkRemoteAuthError,
+    NetworkRemoteUnreachable,
+    usable_host,
+)
 from .schema import (
     AppPayload,
     DevicePayload,
@@ -142,7 +147,7 @@ class Fire2MqttCoordinator(DataUpdateCoordinator[Fire2MqttData]):
             await self._bus.publish(TOPIC_CMD_KEY, key_name)
             return
 
-        host = self.data.device_info.get("ip")
+        host = usable_host(self.data.device_info.get("ip"))
         if not host:
             await self._async_send_key_fallback(
                 key_name,

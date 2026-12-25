@@ -1,7 +1,9 @@
 """Tests for the Fire TV network remote client."""
 from __future__ import annotations
 
-from typing import Any
+import logging
+from contextlib import contextmanager
+from typing import Any, Iterator
 from unittest.mock import MagicMock, patch
 
 import aiohttp
@@ -18,6 +20,7 @@ from custom_components.fire2mqtt.network_remote import (
     NetworkRemoteUnreachable,
     _API_KEY,
     _WAKE_ATTEMPTS,
+    usable_host,
 )
 
 HOST = "10.0.0.50"
@@ -38,6 +41,27 @@ def _connector_error() -> aiohttp.ClientConnectorError:
 def _no_sleep():
     """Patch the retry pause away so the wake-retry tests stay fast."""
     return patch.object(network_remote, "_WAKE_INTERVAL", 0.0)
+
+
+@contextmanager
+def _recorded_posts() -> Iterator[list[dict[str, Any]]]:
+    """Patch the client's session so every ``post`` keyword argument is recorded."""
+    calls: list[dict[str, Any]] = []
+    get_session = network_remote.async_get_clientsession
+
+    def _get_session_recording(hass: HomeAssistant, *args: Any, **kwargs: Any) -> Any:
+        session = get_session(hass, *args, **kwargs)
+        real_post = session.post
+
+        def _post(url: Any, **post_kwargs: Any) -> Any:
+            calls.append({"url": str(url), **post_kwargs})
+            return real_post(url, **post_kwargs)
+
+        session.post = _post
+        return session
+
+    with patch.object(network_remote, "async_get_clientsession", _get_session_recording):
+        yield calls
 
 
 def _fail_then_ok(
@@ -240,3 +264,104 @@ async def test_exception_messages_hide_secrets(remote: FireTvNetworkRemote, aioc
     for err in (auth_err.value, send_err.value):
         assert TOKEN not in str(err)
         assert PIN not in str(err)
+
+
+# ── which address may be sent to ────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("192.168.1.50", "192.168.1.50"),
+        (" 192.168.1.50 ", "192.168.1.50"),
+        ("unknown", None),
+        ("", None),
+        (None, None),
+        (5, None),
+        ("tv.local", None),
+        ("0.0.0.0", None),
+        ("127.0.0.1", None),
+        ("224.0.0.1", None),
+        ("192.168.1.50:80", None),
+    ],
+    ids=[
+        "ipv4",
+        "padded",
+        "unknown-text",
+        "empty",
+        "none",
+        "int",
+        "hostname",
+        "unspecified",
+        "loopback",
+        "multicast",
+        "with-port",
+    ],
+)
+def test_usable_host(value: Any, expected: str | None) -> None:
+    """Only a literal routable IPv4 address may receive the pairing key or a PIN."""
+    assert usable_host(value) == expected
+
+
+async def test_wake_post_does_not_follow_redirects(
+    remote: FireTvNetworkRemote, aioclient_mock: Any
+) -> None:
+    """The wake POST is sent without following redirects."""
+    aioclient_mock.post(f"{CONTROL_URL}/v1/FireTV", exc=_connector_error())
+    aioclient_mock.post(WAKE_URL, status=200, json={})
+
+    with _no_sleep(), _recorded_posts() as posts:
+        with pytest.raises(NetworkRemoteUnreachable):
+            await remote.async_send_action("HOME")
+
+    wake = [p for p in posts if p["url"] == WAKE_URL]
+    assert wake and all(p["allow_redirects"] is False for p in wake)
+
+
+async def test_control_post_does_not_follow_redirects(
+    remote: FireTvNetworkRemote, aioclient_mock: Any
+) -> None:
+    """The control POST is sent without following redirects."""
+    aioclient_mock.post(f"{CONTROL_URL}/v1/FireTV", status=200, json={})
+
+    with _recorded_posts() as posts:
+        await remote.async_send_action("HOME")
+
+    control = [p for p in posts if p["url"].startswith(CONTROL_URL)]
+    assert control and all(p["allow_redirects"] is False for p in control)
+
+
+@pytest.mark.parametrize(
+    ("status", "exc"),
+    [(200, None), (403, None), (None, TimeoutError("read timeout"))],
+    ids=["success", "forbidden", "timeout"],
+)
+async def test_debug_log_hides_the_pin_and_the_token(
+    hass: HomeAssistant, aioclient_mock: Any, caplog: Any, status: int | None, exc: BaseException | None
+) -> None:
+    """Even with DEBUG on, neither the PIN nor the pairing key reaches the log."""
+    kwargs: dict[str, Any] = {}
+    if exc is not None:
+        kwargs["exc"] = exc
+    else:
+        kwargs["status"] = status
+        kwargs["json"] = {"description": TOKEN} if status == 200 else {}
+
+    aioclient_mock.post(f"{CONTROL_URL}/v1/FireTV/pin/verify", **kwargs)
+    # The token also travels in a header on an action, so that path runs too.
+    aioclient_mock.post(f"{CONTROL_URL}/v1/FireTV", status=200, json={})
+    client = FireTvNetworkRemote(hass, HOST, token=TOKEN)
+
+    with caplog.at_level(logging.DEBUG):
+        try:
+            await client.async_verify_pin(PIN)
+        except NetworkRemoteError:
+            pass
+        try:
+            await client.async_send_action("HOME")
+        except NetworkRemoteError:
+            pass
+
+    assert aioclient_mock.call_count >= 2
+    assert PIN not in caplog.text
+    assert TOKEN not in caplog.text

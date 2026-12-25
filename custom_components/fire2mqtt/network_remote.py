@@ -16,6 +16,7 @@ Two rules shape this module:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from typing import Any
 
 import aiohttp
@@ -56,6 +57,24 @@ class NetworkRemoteAuthError(NetworkRemoteError):
 
 class _NotDelivered(Exception):
     """Internal marker: the connection never opened, so the request certainly did not arrive."""
+
+
+def usable_host(value: Any) -> str | None:
+    """The address to talk to, when `value` is one; otherwise None.
+
+    Only a literal address is accepted, because the app reports whatever its network stack gave
+    it: a *name* could resolve to another machine, and that machine would receive the pairing key
+    or the PIN. Unspecified, loopback and multicast addresses are not a TV either.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        address = ipaddress.IPv4Address(value.strip())
+    except ValueError:
+        return None
+    if address.is_unspecified or address.is_loopback or address.is_multicast:
+        return None
+    return str(address)
 
 
 class FireTvNetworkRemote:
@@ -188,7 +207,13 @@ class FireTvNetworkRemote:
         session = async_get_clientsession(self._hass, verify_ssl=False)
         url = f"http://{self._host}:{_WAKE_PORT}/apps/FireTVRemote"
         try:
-            async with session.post(url, headers={"Content-Length": "0"}, timeout=_TIMEOUT):
+            # A redirect would send the wake call, and its headers, to another address.
+            async with session.post(
+                url,
+                headers={"Content-Length": "0"},
+                timeout=_TIMEOUT,
+                allow_redirects=False,
+            ):
                 pass  # the status is ignored: a TV that wakes says nothing useful
         except (aiohttp.ClientError, TimeoutError):
             raise NetworkRemoteUnreachable("The wake request never reached the TV.") from None

@@ -311,3 +311,21 @@ async def test_token_never_reaches_the_log_or_the_message(
 
     assert TOKEN not in caplog.text
     assert TOKEN not in str(err.value)
+
+
+async def test_unknown_ip_goes_back_to_the_app(
+    hass: HomeAssistant,
+    setup_integration,
+    mock_mqtt_subscribe,
+    mock_mqtt_publish,
+    send_action,
+):
+    """The app reports "unknown" when it has no address; that name must never get the key."""
+    await _pair(hass, setup_integration, mock_mqtt_subscribe, ip="unknown")
+
+    with pytest.raises(HomeAssistantError):
+        await _send_key(hass, ["DPAD_UP"])
+    await _send_key(hass, ["HOME"])
+
+    send_action.assert_not_called()
+    assert (TOPIC_CMD_KEY, "HOME") in mock_mqtt_publish.published

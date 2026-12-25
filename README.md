@@ -233,7 +233,9 @@ data:
 ```
 
 After the TV has been idle, the first key can take a few seconds: its remote service is woken first.
-If the TV cannot be reached, Home and Back go through the app and the other keys show an error.
+If the TV certainly did not get the key, Home and Back go through the app instead (Back needs the
+accessibility service, so not on Fire OS 6.7); the other keys show an error. If it is unclear whether
+the key arrived, you get an error and it is not sent again.
 
 Limits: it uses the same interface Amazon's own phone remote apps use, which Amazon does not
 document, so an update could break it. It works on Fire TV, not Google TV. The pairing key is

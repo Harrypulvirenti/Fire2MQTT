@@ -59,6 +59,7 @@ from .network_remote import (
     NetworkRemoteAuthError,
     NetworkRemoteError,
     NetworkRemoteUnreachable,
+    usable_host,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -664,7 +665,7 @@ class Fire2MqttOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            host = _device_ip(self.config_entry)
+            host = usable_host(_device_ip(self.config_entry))
             if host is None:
                 errors["base"] = "no_ip"
             else:

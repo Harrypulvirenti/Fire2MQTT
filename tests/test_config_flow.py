@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
+from multidict import CIMultiDict
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.fire2mqtt.config_flow import Fire2MqttConfigFlow
@@ -35,6 +38,7 @@ from custom_components.fire2mqtt.network_remote import (
     NetworkRemoteError,
     NetworkRemoteUnreachable,
 )
+from tests.conftest import TOPIC_DEVICE, TOPIC_STATUS
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -576,6 +580,75 @@ async def test_pairing_without_an_ip_never_contacts_the_tv(hass: HomeAssistant):
     assert result["errors"] == {"base": "no_ip"}
     request.assert_not_called()
     verify.assert_not_called()
+
+
+async def test_pairing_with_an_unusable_ip_never_contacts_the_tv(hass: HomeAssistant):
+    """The app reports "unknown" when it has no address, and that is not a machine to pair with."""
+    entry = _pairing_entry(hass)
+    entry.runtime_data.coordinator.data.device_info = {"ip": "unknown"}
+    with _remote() as (request, verify):
+        flow_id = (await hass.config_entries.options.async_init(entry.entry_id))["flow_id"]
+        result = await hass.config_entries.options.async_configure(
+            flow_id, user_input={"next_step_id": "pair_remote"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+    assert result["step_id"] == "pair_remote"
+    assert result["errors"] == {"base": "no_ip"}
+    request.assert_not_called()
+    verify.assert_not_called()
+
+
+async def test_pairing_a_loaded_entry_then_sends_with_the_new_token(
+    hass: HomeAssistant,
+    setup_integration,
+    mock_mqtt_subscribe,
+    aioclient_mock: Any,
+):
+    """Pairing a real entry saves the token, reloads the entry, and the next key uses it."""
+    device = json.dumps(
+        {"model": "Fire TV Stick 4K", "fire_os": "7.6.9.0", "ip": TV_HOST, "schema_version": 2}
+    )
+    control_url = f"https://{TV_HOST}:8080/v1/FireTV"
+    aioclient_mock.post(control_url, status=200, json={})
+
+    await mock_mqtt_subscribe.deliver(TOPIC_STATUS, "online")
+    await mock_mqtt_subscribe.deliver(TOPIC_DEVICE, device)
+    await hass.async_block_till_done()
+
+    with _remote():
+        flow_id = (await hass.config_entries.options.async_init(setup_integration.entry_id))["flow_id"]
+        result = await hass.config_entries.options.async_configure(
+            flow_id, user_input={"next_step_id": "pair_remote"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={}
+        )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], user_input={"pin": PIN}
+        )
+
+    assert result["reason"] == "remote_paired"
+    assert setup_integration.data[CONF_REMOTE_TOKEN] == PAIR_TOKEN
+    await hass.async_block_till_done()
+
+    # The reloaded coordinator hears the app's retained device message again.
+    await mock_mqtt_subscribe.deliver(TOPIC_STATUS, "online")
+    await mock_mqtt_subscribe.deliver(TOPIC_DEVICE, device)
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        "remote",
+        "send_command",
+        {"entity_id": "remote.fire_tv_test_device_remote", "command": ["DPAD_UP"]},
+        blocking=True,
+    )
+
+    method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert method == "POST"
+    assert str(url) == f"{control_url}?action=dpad_up"
+    assert CIMultiDict(headers)["X-Client-Token"] == PAIR_TOKEN
 
 
 async def test_unpairing_removes_only_the_token(hass: HomeAssistant):
