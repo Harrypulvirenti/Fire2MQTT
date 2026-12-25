@@ -586,6 +586,52 @@ def test_saved_broker_credentials():
     ) == ("tvuser", "tvpass")
 
 
+# ── protected provisioning entry (APK accepts broker settings only from adb) ──
+
+_INSTALLED = {
+    f"pm list packages {FIRE2MQTT_PACKAGE}": f"package:{FIRE2MQTT_PACKAGE}",
+    "dumpsys package": "android.permission.WRITE_SECURE_SETTINGS: granted=true",
+}
+
+
+def _launches(device) -> list[str]:
+    return [c.args[0] for c in device.shell.call_args_list if "am start" in c.args[0]]
+
+
+async def test_provision_launches_the_protected_entry(hass: HomeAssistant, _patch_adb_imports):
+    device = _patch_adb_imports["device"] = _fake_device(dict(_INSTALLED))
+    await async_provision(hass, "10.0.0.50", _cfg())
+    (launch,) = _launches(device)
+    assert launch.startswith(f"am start -n {FIRE2MQTT_PACKAGE}/.ui.ProvisionActivity ")
+
+
+async def test_provision_falls_back_for_apks_without_the_protected_entry(
+    hass: HomeAssistant, _patch_adb_imports
+):
+    """APKs up to 0.9.0 take the extras on MainActivity."""
+    device = _patch_adb_imports["device"] = _fake_device({
+        **_INSTALLED,
+        ".ui.ProvisionActivity": "Error type 3\nError: Activity class {x} does not exist.",
+    })
+    result = await async_provision(hass, "10.0.0.50", _cfg())
+    first, second = _launches(device)
+    assert "/.ui.ProvisionActivity " in first
+    assert second.startswith(f"am start -n {FIRE2MQTT_LAUNCH_COMPONENT} --es broker_host")
+    assert result.launched is True
+
+
+async def test_provision_reports_a_refused_launch(hass: HomeAssistant, _patch_adb_imports):
+    """A refused launch means nothing was pushed; it must not pass as success."""
+    _patch_adb_imports["device"] = _fake_device({
+        **_INSTALLED,
+        ".ui.ProvisionActivity": "java.lang.SecurityException: Permission Denial: starting Intent",
+    })
+    with pytest.raises(ProvisionError) as err:
+        await async_provision(hass, "10.0.0.50", _cfg(password="hunter2"))
+    assert err.value.reason == "launch_failed"
+    assert "hunter2" not in str(err.value)
+
+
 async def test_provision_calls_on_launch_right_before_the_launch(
     hass: HomeAssistant, _patch_adb_imports
 ):

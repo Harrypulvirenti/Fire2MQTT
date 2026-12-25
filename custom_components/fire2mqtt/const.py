@@ -32,6 +32,9 @@ DEFAULT_BROKER_PORT_TLS = 8883
 ADB_PORT = 5555
 FIRE2MQTT_PACKAGE = "dev.harrypulvirenti.fire2mqtt"
 FIRE2MQTT_LAUNCH_COMPONENT = f"{FIRE2MQTT_PACKAGE}/.ui.MainActivity"
+# Entry the app accepts broker settings on: only the adb shell may start it. APKs up to 0.9.0
+# don't have it and take the settings on FIRE2MQTT_LAUNCH_COMPONENT.
+FIRE2MQTT_PROVISION_COMPONENT = f"{FIRE2MQTT_PACKAGE}/.ui.ProvisionActivity"
 ADB_KEY_FILENAME = "fire2mqtt_adbkey"
 
 # Launch-intent extra keys — the wire contract for pushing broker config to the app

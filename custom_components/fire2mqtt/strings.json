@@ -90,7 +90,8 @@
       "download_failed": "Could not download the APK from GitHub releases. {detail}",
       "no_apk_asset": "The latest GitHub release has no APK attached.",
       "username_required": "Enter a username for the custom MQTT user, or clear the password to use Home Assistant's own MQTT login.",
-      "password_required": "Enter the password for this MQTT user."
+      "password_required": "Enter the password for this MQTT user.",
+      "launch_failed": "The app is installed, but the device refused to start it with the broker settings. Update the app and try again."
     },
     "abort": {
       "mqtt_not_configured": "The MQTT integration must be configured before setting up Fire2MQTT.",
