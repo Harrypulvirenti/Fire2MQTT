@@ -20,6 +20,7 @@ import os
 import shlex
 import tempfile
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -142,6 +143,29 @@ def _build_launch_cmd(component: str, config: BrokerConfig, with_address: bool =
     return " ".join(parts)
 
 
+_LAUNCH_CONTEXT: ContextVar[object | None] = ContextVar("fire2mqtt_launch", default=None)
+
+
+async def _async_send_launch(device, command: str) -> str:
+    """Keep adb-shell's packet dumps from exposing the broker login."""
+    logger = logging.getLogger("adb_shell.adb_device_async")
+    launch = object()
+
+    def outside_launch(_record: logging.LogRecord) -> bool:
+        # Packet log formats may change between adb-shell versions, and an echo
+        # can span reads. Suppress every record from this launch.
+        return _LAUNCH_CONTEXT.get() is not launch
+
+    # Each overlapping launch owns its filter and removes only its own instance.
+    token = _LAUNCH_CONTEXT.set(launch)
+    logger.addFilter(outside_launch)
+    try:
+        return await device.shell(command)
+    finally:
+        logger.removeFilter(outside_launch)
+        _LAUNCH_CONTEXT.reset(token)
+
+
 async def _async_launch_with_config(
     device, config: BrokerConfig, with_address: bool = True
 ) -> None:
@@ -150,9 +174,13 @@ async def _async_launch_with_config(
     ``am start`` reports failure only in its output, so a refused launch would otherwise pass
     as success with nothing pushed. Raises :class:`ProvisionError`.
     """
-    out = await device.shell(_build_launch_cmd(FIRE2MQTT_PROVISION_COMPONENT, config, with_address))
+    out = await _async_send_launch(
+        device, _build_launch_cmd(FIRE2MQTT_PROVISION_COMPONENT, config, with_address)
+    )
     if "does not exist" in out:  # APK up to 0.9.0
-        out = await device.shell(_build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, config, with_address))
+        out = await _async_send_launch(
+            device, _build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, config, with_address)
+        )
     if "Permission Denial" in out or "does not exist" in out:
         # Not the raw output: it may echo the command, which carries the password.
         raise ProvisionError("launch_failed", "The device refused to start the Fire2MQTT app")

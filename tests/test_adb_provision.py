@@ -1,7 +1,10 @@
 """Tests for the optional ADB provisioning module."""
 from __future__ import annotations
 
+import asyncio
+import logging
 import shlex
+import traceback
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,11 +13,16 @@ from homeassistant.core import HomeAssistant
 from custom_components.fire2mqtt.adb_provision import (
     BrokerConfig,
     ProvisionError,
+    _async_launch_with_config,
     _build_launch_cmd,
     async_provision,
     async_update_apk,
 )
-from custom_components.fire2mqtt.const import FIRE2MQTT_LAUNCH_COMPONENT, FIRE2MQTT_PACKAGE
+from custom_components.fire2mqtt.const import (
+    FIRE2MQTT_LAUNCH_COMPONENT,
+    FIRE2MQTT_PACKAGE,
+    FIRE2MQTT_PROVISION_COMPONENT,
+)
 
 
 def _cfg(**overrides) -> BrokerConfig:
@@ -31,6 +39,21 @@ def _cfg(**overrides) -> BrokerConfig:
     return BrokerConfig(**base)
 
 
+_ADB_LOG = logging.getLogger("adb_shell.adb_device_async")
+
+
+def _log_shell(cmd: str) -> None:
+    """Mirror adb-shell 0.4.4 even when the optional dependency is absent."""
+    data = b"shell:" + cmd.encode() + b"\0"
+    _ADB_LOG.debug("bulk_write(%d): %r", len(data), data)
+
+
+def _assert_safe(caplog) -> None:
+    for text in (caplog.text, repr([r.args for r in caplog.records])):
+        for marker in ("broker_username", "broker_password", "login_marker", "secret_marker"):
+            assert marker not in text
+
+
 def _fake_device(shell_map: dict[str, str]) -> MagicMock:
     """Build a fake AdbDeviceTcpAsync whose shell() returns canned output by substring match."""
     device = MagicMock()
@@ -39,6 +62,7 @@ def _fake_device(shell_map: dict[str, str]) -> MagicMock:
     device.push = AsyncMock()
 
     async def _shell(cmd: str, *args, **kwargs) -> str:
+        _log_shell(cmd)
         for needle, out in shell_map.items():
             if needle in cmd:
                 return out
@@ -306,12 +330,13 @@ async def test_update_apk_signature_mismatch_without_recovery_raises(
 
 
 async def test_update_apk_signature_mismatch_self_heals_with_recovery(
-    hass: HomeAssistant, _patch_adb_imports
+    hass: HomeAssistant, _patch_adb_imports, caplog
 ):
     # In-place install fails (key changed); the clean fresh install then succeeds.
     calls: list[str] = []
 
     async def _shell(cmd: str, *args, **kwargs) -> str:
+        _log_shell(cmd)
         calls.append(cmd)
         if "pm install -r -g" in cmd:
             return "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]"
@@ -319,6 +344,7 @@ async def test_update_apk_signature_mismatch_self_heals_with_recovery(
             return "Success"
         return ""
 
+    caplog.set_level(logging.DEBUG, logger=_ADB_LOG.name)
     device = _fake_device({})
     device.shell = AsyncMock(side_effect=_shell)
     _patch_adb_imports["device"] = device
@@ -339,6 +365,7 @@ async def test_update_apk_signature_mismatch_self_heals_with_recovery(
     launch = next(c for c in calls if "am start" in c)
     assert "--es broker_host 192.168.1.10" in launch
     device.close.assert_awaited_once()
+    _assert_safe(caplog)
 
 
 async def test_update_apk_uses_generous_install_timeout(hass: HomeAssistant, _patch_adb_imports):
@@ -598,17 +625,22 @@ def _launches(device) -> list[str]:
     return [c.args[0] for c in device.shell.call_args_list if "am start" in c.args[0]]
 
 
-async def test_provision_launches_the_protected_entry(hass: HomeAssistant, _patch_adb_imports):
+async def test_provision_launches_the_protected_entry(
+    hass: HomeAssistant, _patch_adb_imports, caplog
+):
+    caplog.set_level(logging.DEBUG, logger=_ADB_LOG.name)
     device = _patch_adb_imports["device"] = _fake_device(dict(_INSTALLED))
     await async_provision(hass, "10.0.0.50", _cfg())
     (launch,) = _launches(device)
     assert launch.startswith(f"am start -n {FIRE2MQTT_PACKAGE}/.ui.ProvisionActivity ")
+    _assert_safe(caplog)
 
 
 async def test_provision_falls_back_for_apks_without_the_protected_entry(
-    hass: HomeAssistant, _patch_adb_imports
+    hass: HomeAssistant, _patch_adb_imports, caplog
 ):
     """APKs up to 0.9.0 take the extras on MainActivity."""
+    caplog.set_level(logging.DEBUG, logger=_ADB_LOG.name)
     device = _patch_adb_imports["device"] = _fake_device({
         **_INSTALLED,
         ".ui.ProvisionActivity": "Error type 3\nError: Activity class {x} does not exist.",
@@ -618,6 +650,7 @@ async def test_provision_falls_back_for_apks_without_the_protected_entry(
     assert "/.ui.ProvisionActivity " in first
     assert second.startswith(f"am start -n {FIRE2MQTT_LAUNCH_COMPONENT} --es broker_host")
     assert result.launched is True
+    _assert_safe(caplog)
 
 
 async def test_provision_reports_a_refused_launch(hass: HomeAssistant, _patch_adb_imports):
@@ -652,10 +685,12 @@ async def test_provision_calls_on_launch_right_before_the_launch(
 
 @pytest.mark.parametrize("installed", [True, False])
 async def test_provision_keep_address_leaves_the_apps_broker_address_alone(
-    hass: HomeAssistant, _patch_adb_imports, installed
+    hass: HomeAssistant, _patch_adb_imports, caplog, installed
 ):
     """The app may use another address than HA's MQTT integration, or TLS. A freshly installed
-    app has no address yet, so it still gets HA's. The custom user is sent either way."""
+    app has no address yet, so it still gets HA's. The custom user is sent either way, and
+    never logged."""
+    caplog.set_level(logging.DEBUG, logger=_ADB_LOG.name)
     device = _patch_adb_imports["device"] = _fake_device({
         f"pm list packages {FIRE2MQTT_PACKAGE}": (
             f"package:{FIRE2MQTT_PACKAGE}" if installed else ""
@@ -673,6 +708,7 @@ async def test_provision_keep_address_leaves_the_apps_broker_address_alone(
         assert (f"--es {extra} " in launch) is not installed
     for extra in ("broker_username", "broker_password", "topic_prefix", "device_id"):
         assert f"--es {extra} " in launch
+    _assert_safe(caplog)
 
 
 @pytest.mark.parametrize("with_address", [True, False])
@@ -682,3 +718,85 @@ def test_ha_login_is_only_sent_together_with_ha_broker_address(with_address):
     for extra in ("broker_host", "broker_username", "broker_password"):
         assert (f"--es {extra} " in cmd) is with_address
     assert "--es topic_prefix " in cmd
+
+
+async def test_concurrent_launches_and_cancellation(caplog):
+    """Cancelling one launch must not expose another or silence unrelated traffic."""
+    caplog.set_level(logging.DEBUG, logger=_ADB_LOG.name)
+    before = list(_ADB_LOG.filters)
+    release = asyncio.Event()
+
+    async def launch(ready):
+        async def shell(cmd):
+            ready.set()
+            await release.wait()
+            _log_shell(cmd)
+            _ADB_LOG.debug("bulk_read(%d): %.1000r", 13, b"secret_marker")
+            return ""
+
+        device = _fake_device({})
+        device.shell.side_effect = shell
+        await _async_launch_with_config(device, _cfg(password="secret_marker"))
+
+    first, second = asyncio.Event(), asyncio.Event()
+    a = asyncio.create_task(launch(first))
+    b = asyncio.create_task(launch(second))
+    try:
+        await first.wait()
+        await second.wait()
+        _log_shell("pm list packages")
+        _ADB_LOG.debug("bulk_read(%d): %.1000r", 7, b"visible")
+        a.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await a
+    finally:
+        release.set()
+        await b
+    assert _ADB_LOG.filters == before
+    assert "pm list packages" in caplog.text and "visible" in caplog.text
+    _assert_safe(caplog)
+
+
+@pytest.mark.parametrize("drop", [False, True])
+async def test_real_adb_launch_logging(caplog, drop):
+    """Use real ADB framing, logging and TCP timeout handling without a socket."""
+    adb = pytest.importorskip("adb_shell.adb_device_async")
+    caplog.set_level(logging.DEBUG, logger="adb_shell")
+    before = list(_ADB_LOG.filters)
+    device = adb.AdbDeviceTcpAsync("example.invalid")
+    device._available = True
+    transport = device._io_manager._transport
+    transport._writer = MagicMock(drain=AsyncMock())
+    config = _cfg(username="login_marker", password="secret_marker ' $")
+    echo = b"Permission Denial: " + _build_launch_cmd(
+        FIRE2MQTT_PROVISION_COMPONENT, config
+    ).encode()
+    reply = adb.AdbMessage(adb.constants.WRTE, 2, 1, echo)
+    split = echo.index(b"secret_marker") + len(b"secret")
+    transport._reader = AsyncMock()
+    transport._reader.read.side_effect = [
+        adb.AdbMessage(adb.constants.OKAY, 2, 1).pack(),
+        reply.pack(),
+        echo[:split],
+        echo[split:],
+        adb.AdbMessage(adb.constants.CLSE, 2, 1).pack(),
+    ]
+    if drop:
+        transport._writer.drain.side_effect = [None, asyncio.TimeoutError()]
+    expected = adb.exceptions.TcpTimeoutException if drop else ProvisionError
+    with pytest.raises(expected) as caught:
+        await _async_launch_with_config(device, config)
+    if not drop:
+        assert caught.value.reason == "launch_failed"
+    assert _ADB_LOG.filters == before
+    assert transport._writer.write.call_args_list[1].args[0] == (
+        b"shell:" + echo.removeprefix(b"Permission Denial: ") + b"\0"
+    )
+    assert not any(record.name == _ADB_LOG.name for record in caplog.records)
+    for text in (caplog.text, repr([record.args for record in caplog.records])):
+        assert "secret" not in text and "_marker" not in text
+    for text in (str(caught.value), "".join(traceback.format_exception(caught.value))):
+        assert "am start" not in text and "secret_marker" not in text
+    _assert_safe(caplog)
+    _log_shell("pm list packages")
+    assert "pm list packages" in caplog.text
