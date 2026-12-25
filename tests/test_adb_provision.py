@@ -609,7 +609,7 @@ async def test_provision_keep_address_leaves_the_apps_broker_address_alone(
     hass: HomeAssistant, _patch_adb_imports, installed
 ):
     """The app may use another address than HA's MQTT integration, or TLS. A freshly installed
-    app has no address yet, so it still gets HA's."""
+    app has no address yet, so it still gets HA's. The custom user is sent either way."""
     device = _patch_adb_imports["device"] = _fake_device({
         f"pm list packages {FIRE2MQTT_PACKAGE}": (
             f"package:{FIRE2MQTT_PACKAGE}" if installed else ""
@@ -619,9 +619,20 @@ async def test_provision_keep_address_leaves_the_apps_broker_address_alone(
     with patch(
         "custom_components.fire2mqtt.adb_provision._async_install_latest_apk", AsyncMock()
     ):
-        await async_provision(hass, "10.0.0.50", _cfg(), keep_address=True)
+        await async_provision(
+            hass, "10.0.0.50", _cfg(login_needs_address=False), keep_address=True
+        )
     launch = device.shell.call_args_list[-1].args[0]
     for extra in ("broker_host", "broker_port", "use_tls"):
         assert (f"--es {extra} " in launch) is not installed
     for extra in ("broker_username", "broker_password", "topic_prefix", "device_id"):
         assert f"--es {extra} " in launch
+
+
+@pytest.mark.parametrize("with_address", [True, False])
+def test_ha_login_is_only_sent_together_with_ha_broker_address(with_address):
+    """The app may use another broker, which must not receive HA's login."""
+    cmd = _build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, _cfg(), with_address=with_address)
+    for extra in ("broker_host", "broker_username", "broker_password"):
+        assert (f"--es {extra} " in cmd) is with_address
+    assert "--es topic_prefix " in cmd

@@ -441,7 +441,7 @@ class _Device:
             cb(self._msg(topic, payload, retain=False))
 
     async def provision(self, hass, host, config, port, on_launch=None, keep_address=False):
-        from custom_components.fire2mqtt.adb_provision import ProvisionResult
+        from custom_components.fire2mqtt.adb_provision import ProvisionResult, _build_launch_cmd
 
         if self.provision_error is not None:
             raise self.provision_error
@@ -451,6 +451,8 @@ class _Device:
             on_launch()
         self.configs.append((host, config))
         self.keep_address = keep_address
+        # What an installed app would be sent.
+        self.launch = _build_launch_cmd("app", config, with_address=not keep_address)
         if self.comes_online:
             self._publish(config)
             for n, payload in enumerate(self.after_online, start=1):
@@ -558,13 +560,11 @@ async def test_reconfigure_rejects_invalid_prefix(hass: HomeAssistant):
     assert device.configs == []
 
 
-async def test_reconfigure_without_custom_user_pushes_ha_login(hass: HomeAssistant):
+async def test_reconfigure_without_custom_user_saves_no_login(hass: HomeAssistant):
     _add_mqtt_entry(hass, broker="192.168.1.50", port=1883, username="ha", password="ha-pass")
     entry = _reconfigure_entry(hass)
     device = _Device()
     await _reconfigure(hass, entry, {CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX}, device)
-    _, config = device.configs[0]
-    assert (config.username, config.password) == ("ha", "ha-pass")
     assert CONF_BROKER_USERNAME not in entry.data
     assert CONF_BROKER_PASSWORD not in entry.data
 
@@ -653,6 +653,46 @@ async def test_reconfigure_clearing_username_returns_to_ha_login(hass: HomeAssis
     assert CONF_BROKER_PASSWORD not in entry.data
     _, config = device.configs[0]
     assert (config.username, config.password) == ("ha", "ha-pass")
+
+
+@pytest.mark.parametrize(
+    ("saved", "custom", "sent", "kept"),
+    [
+        # Only the prefix changes: the app may use another broker, so HA's login stays home.
+        pytest.param({}, None, "", "ha-pass 192.168.1.50 broker_username", id="prefix_only"),
+        pytest.param({}, {}, "", "ha-pass 192.168.1.50 broker_username", id="empty_section"),
+        # The custom user is meant for the app's own broker, wherever that is.
+        pytest.param(
+            {}, {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+            "tvuser tvpass", "ha-pass 192.168.1.50", id="custom_user_set",
+        ),
+        pytest.param(
+            {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"}, None,
+            "tvuser tvpass", "ha-pass 192.168.1.50", id="custom_user_kept",
+        ),
+        # Back to HA's login: only together with HA's broker address.
+        pytest.param(
+            {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"}, {},
+            "ha-pass 192.168.1.50", "tvuser tvpass", id="custom_user_cleared",
+        ),
+    ],
+)
+async def test_reconfigure_sends_ha_login_only_with_ha_broker_address(
+    hass: HomeAssistant, saved, custom, sent, kept
+):
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883, username="ha", password="ha-pass")
+    entry = _reconfigure_entry(hass, **saved)
+    device = _Device()
+    user_input = {CONF_TOPIC_PREFIX: "newprefix"}
+    if custom is not None:
+        user_input[CONF_CUSTOM_MQTT_USER] = custom
+    result = await _reconfigure(hass, entry, user_input, device)
+    assert result["reason"] == "reconfigure_successful"
+    assert "newprefix" in device.launch
+    for value in sent.split():
+        assert value in device.launch
+    for value in kept.split():
+        assert value not in device.launch
 
 
 async def test_reconfigure_adb_failure_still_saves_and_warns(hass: HomeAssistant):

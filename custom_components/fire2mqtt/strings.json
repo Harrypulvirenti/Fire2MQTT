@@ -43,7 +43,7 @@
         "sections": {
           "custom_mqtt_user": {
             "name": "Custom MQTT user (optional)",
-            "description": "Leave empty to use Home Assistant's own MQTT login (default). Fill in to give the Fire2MQTT app on this device its own broker user, for example one limited to its own topics. It's kept and re-sent whenever Home Assistant re-provisions the app. To go back to Home Assistant's login, clear the username.",
+            "description": "Leave empty to use Home Assistant's own MQTT login (default). Fill in to give the Fire2MQTT app on this device its own broker user, for example one limited to its own topics. It's kept and re-sent whenever Home Assistant re-provisions the app. To go back to Home Assistant's login and broker address, clear the username.",
             "data": {
               "broker_username": "Username",
               "broker_password": "Password"

@@ -94,6 +94,10 @@ class BrokerConfig:
     device_id: str
     topic_prefix: str
     use_tls: bool
+    # Whether the login belongs to the broker at ``host``, like the one HA's MQTT integration
+    # uses. Such a login is never sent without the address. False for the custom MQTT user,
+    # which is meant for whatever broker the app uses.
+    login_needs_address: bool = True
 
 
 @dataclass
@@ -110,15 +114,20 @@ def _build_launch_cmd(component: str, config: BrokerConfig, with_address: bool =
     Every value is ``shlex.quote``d because passwords may contain spaces or shell
     metacharacters. All extras are passed as strings (``--es``); the app parses them
     (see the APK's ProvisioningExtras). Pure + side-effect free so it's unit-testable.
-    ``with_address=False`` leaves out where the broker is; the app keeps what it has for any
-    missing extra.
+    ``with_address=False`` leaves out where the broker is, and with it a login that belongs to
+    that broker: the app may use another one, which must not receive it. The app keeps what it
+    has for any missing extra.
     """
     extras = {
-        EXTRA_BROKER_USERNAME: config.username,
-        EXTRA_BROKER_PASSWORD: config.password,
         EXTRA_TOPIC_PREFIX: config.topic_prefix,
         EXTRA_DEVICE_ID: config.device_id,
     }
+    if with_address or not config.login_needs_address:
+        extras = {
+            EXTRA_BROKER_USERNAME: config.username,
+            EXTRA_BROKER_PASSWORD: config.password,
+            **extras,
+        }
     if with_address:
         extras = {
             EXTRA_BROKER_HOST: config.host,
@@ -327,7 +336,8 @@ async def async_provision(
 
     ``on_launch`` is called right before the config is sent: until then, the app can only be
     connected with its old settings. ``keep_address`` leaves an app that was already installed
-    on the broker address, port and TLS setting it has.
+    on the broker address, port and TLS setting it has, and on its login unless ``config`` has
+    a custom one (see ``BrokerConfig.login_needs_address``).
     """
     device = await _async_connect_device(hass, host, port)
 
@@ -410,6 +420,7 @@ async def async_recovery_broker_config(
         device_id=device_id,
         topic_prefix=topic_prefix,
         use_tls=port == 8883,
+        login_needs_address=credentials is None,
     )
 
 

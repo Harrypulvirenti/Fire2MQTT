@@ -291,7 +291,10 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
                     data.pop(CONF_BROKER_PASSWORD, None)
                 try:
                     reason, placeholders = await self._async_reprovision(
-                        _device_ip(entry), {**data, CONF_TOPIC_PREFIX: prefix}
+                        _device_ip(entry),
+                        {**data, CONF_TOPIC_PREFIX: prefix},
+                        # Going back to HA's login means going back to HA's broker too.
+                        keep_address=not (saved_username and not typed_username),
                     )
                     if prefix != data.get(CONF_TOPIC_PREFIX, DEFAULT_TOPIC_PREFIX):
                         # HA learns the device's IP from what the app publishes under the
@@ -355,9 +358,13 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     async def _async_reprovision(
-        self, host: str | None, data: dict
+        self, host: str | None, data: dict, keep_address: bool
     ) -> tuple[str, dict[str, str]]:
         """Push ``data``'s settings to the device over ADB and wait for the app to reconnect.
+
+        ``keep_address``: the app may reach the broker on another address than HA does, over
+        TLS, or use another broker, so its address is left alone. HA's own login is then not
+        sent either.
 
         Returns the abort reason and its placeholders: ``reconfigure_successful`` once the app
         published a live ``online`` on its status topic after the settings were sent (proof it
@@ -413,10 +420,13 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
             return "reconfigure_not_provisioned", {"detail": str(err)}
         try:
             try:
-                # keep_address: only the login and prefix are edited here, and the app may reach
-                # the broker on another address than HA does, or over TLS.
                 await async_provision(
-                    self.hass, host, config, ADB_PORT, on_launch=_on_launch, keep_address=True
+                    self.hass,
+                    host,
+                    config,
+                    ADB_PORT,
+                    on_launch=_on_launch,
+                    keep_address=keep_address,
                 )
             except ProvisionError as err:
                 return "reconfigure_not_provisioned", {"detail": str(err)}
