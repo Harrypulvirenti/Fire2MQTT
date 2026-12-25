@@ -83,6 +83,8 @@ _LOCAL_ONLY_HOSTS = frozenset(
 )
 
 
+# How long to wait for the app's retained status message.
+_STATUS_TIMEOUT = 4.0
 # How long Reconfigure waits for the app to reconnect after re-provisioning.
 _RECONFIGURE_ONLINE_TIMEOUT = 15.0
 
@@ -292,13 +294,18 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
                     host, {**data, CONF_TOPIC_PREFIX: prefix}
                 )
                 if prefix != old_prefix:
-                    if reason == "reconfigure_successful":
+                    if reason == "reconfigure_not_provisioned" and await self._async_app_uses(
+                        prefix, data[CONF_DEVICE_ID]
+                    ):
+                        # Set in the app by hand (no ADB needed), or typed wrong here at setup.
+                        reason = "reconfigure_prefix_only"
+                    if reason in ("reconfigure_successful", "reconfigure_prefix_only"):
                         self.hass.config_entries.async_update_entry(
                             entry, data={**data, CONF_TOPIC_PREFIX: prefix}
                         )
                     else:
                         # HA learns the device's IP from what the app publishes under the
-                        # prefix. Listening on one the app isn't confirmed to use would lose
+                        # prefix. Listening on one the app isn't known to use would lose
                         # the IP, and with it Re-provision and Reconfigure.
                         reason = "reconfigure_prefix_not_changed"
                 if entry.state is not ConfigEntryState.LOADED:
@@ -418,21 +425,33 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
         finally:
             unsub()
 
+    async def _async_app_uses(self, prefix: str, device_id: str) -> bool:
+        """Whether the app publishes (or last published) under ``prefix``."""
+        try:
+            return bool(await self._async_app_status(prefix, device_id))
+        except HomeAssistantError:  # MQTT isn't available
+            return False
+
     async def _check_apk_reachable(self, prefix: str, device_id: str) -> bool:
-        """Subscribe to LWT topic for up to 4 seconds; return True if 'online' received."""
+        """Return True if the app's status on this prefix is 'online'."""
+        return await self._async_app_status(prefix, device_id) == "online"
+
+    async def _async_app_status(self, prefix: str, device_id: str) -> str | None:
+        """The app's status under ``prefix`` (retained, so also for a device that is off), or
+        None if nothing arrives in time: the app has never used this prefix."""
         topic = TOPIC_STATUS.format(prefix=prefix, device_id=device_id)
-        result: asyncio.Future[bool] = self.hass.loop.create_future()
+        result: asyncio.Future[str] = self.hass.loop.create_future()
 
         @callback
         def _on_status(msg: mqtt.ReceiveMessage) -> None:
             if not result.done():
-                result.set_result(msg.payload.strip().lower() == "online")
+                result.set_result(msg.payload.strip().lower())
 
         unsub = await mqtt.async_subscribe(self.hass, topic, _on_status)
         try:
-            return await asyncio.wait_for(asyncio.shield(result), timeout=4.0)
+            return await asyncio.wait_for(asyncio.shield(result), timeout=_STATUS_TIMEOUT)
         except asyncio.TimeoutError:
-            return False
+            return None
         finally:
             unsub()
 

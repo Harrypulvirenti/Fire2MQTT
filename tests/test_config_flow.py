@@ -396,7 +396,9 @@ class _Device:
     answers on the status topic like the app would (a retained copy on subscribe, then a
     live ``online`` once provisioned, unless ``comes_online`` is False)."""
 
-    def __init__(self, comes_online: bool = True, provision_error=None) -> None:
+    def __init__(self, comes_online: bool = True, provision_error=None, status=None) -> None:
+        # Retained status the broker holds, per topic prefix.
+        self.status = status if status is not None else {DEFAULT_TOPIC_PREFIX: "online"}
         self.comes_online = comes_online
         self.provision_error = provision_error
         self.callbacks: dict[str, list] = {}
@@ -411,7 +413,9 @@ class _Device:
 
     async def subscribe(self, hass, topic, callback):
         self.callbacks.setdefault(topic, []).append(callback)
-        callback(self._msg(topic, "online", retain=True))  # stale retained copy
+        for prefix, payload in self.status.items():  # stale retained copy
+            if topic.startswith(f"{prefix}/"):
+                callback(self._msg(topic, payload, retain=True))
 
         def _unsub():
             self.unsubscribed += 1
@@ -441,6 +445,9 @@ class _Device:
                 side_effect=self.provision,
             ),
             patch("custom_components.fire2mqtt.config_flow._RECONFIGURE_ONLINE_TIMEOUT", 0.05),
+            patch(
+                "custom_components.fire2mqtt.config_flow._STATUS_TIMEOUT", 0.05
+            ),
             # The entry isn't really set up here; reloading it is HA's job, not under test.
             patch("homeassistant.config_entries.ConfigEntries.async_schedule_reload") as reload,
         ):
@@ -685,6 +692,7 @@ async def test_reconfigure_prefix_saved_only_after_the_app_confirms_it(hass: Hom
         pytest.param(None, {}, id="ip_unknown"),
         pytest.param("10.0.0.50", {"provision_error": "adb"}, id="adb_failed"),
         pytest.param("10.0.0.50", {"comes_online": False}, id="not_online"),
+        pytest.param(None, {"status": {"newprefix": ""}}, id="status_cleared"),
     ],
 )
 async def test_reconfigure_keeps_the_old_prefix_unless_the_app_confirms_it(
@@ -708,6 +716,33 @@ async def test_reconfigure_keeps_the_old_prefix_unless_the_app_confirms_it(
     assert result["description_placeholders"]["detail"]
     assert entry.data[CONF_TOPIC_PREFIX] == DEFAULT_TOPIC_PREFIX
     assert entry.data[CONF_BROKER_USERNAME] == "tvuser"  # the login is saved regardless
+
+
+@pytest.mark.parametrize("status", ["online", "offline"])
+@pytest.mark.parametrize(
+    ("ip", "error"),
+    [
+        pytest.param(None, None, id="wrong_prefix_at_setup"),
+        pytest.param("10.0.0.50", "timed out", id="adb_off"),
+    ],
+)
+async def test_reconfigure_saves_a_prefix_the_app_already_uses_without_adb(
+    hass: HomeAssistant, ip, error, status
+):
+    """Someone who set the prefix in the app by hand must be able to match it here without ADB,
+    including to correct a prefix that was typed wrong at setup (so no IP was ever learned)."""
+    from custom_components.fire2mqtt.adb_provision import ProvisionError
+
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass, ip=ip)
+    device = _Device(
+        provision_error=ProvisionError("adb_unreachable", error) if error else None,
+        status={"home/tv": status},
+    )
+    result = await _reconfigure(hass, entry, {CONF_TOPIC_PREFIX: "home/tv"}, device)
+    assert result["reason"] == "reconfigure_prefix_only"
+    assert result["description_placeholders"]["detail"]
+    assert entry.data[CONF_TOPIC_PREFIX] == "home/tv"
 
 
 async def test_reconfigure_unknown_device_ip_still_saves_and_warns(hass: HomeAssistant):
@@ -745,11 +780,11 @@ async def test_reconfigure_with_mqtt_disabled_still_saves_and_warns(hass: HomeAs
     device = _Device()
     device.subscribe = AsyncMock(side_effect=HomeAssistantError("MQTT is not enabled"))
     result = await _reconfigure(hass, entry, {
-        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_TOPIC_PREFIX: "newprefix",
         CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
     }, device)
     assert result["type"] == "abort"
-    assert result["reason"] == "reconfigure_not_provisioned"
+    assert result["reason"] == "reconfigure_prefix_not_changed"
     assert "MQTT is not enabled" in result["description_placeholders"]["detail"]
     assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
     assert device.configs == []
