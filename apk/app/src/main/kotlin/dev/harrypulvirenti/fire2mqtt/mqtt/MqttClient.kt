@@ -5,6 +5,7 @@ import com.hivemq.client.mqtt.MqttGlobalPublishFilter
 import com.hivemq.client.mqtt.datatypes.MqttQos
 import com.hivemq.client.mqtt.mqtt5.Mqtt5AsyncClient
 import com.hivemq.client.mqtt.mqtt5.Mqtt5Client
+import com.hivemq.client.mqtt.mqtt5.message.disconnect.Mqtt5DisconnectReasonCode
 import com.hivemq.client.mqtt.mqtt5.message.publish.Mqtt5Publish
 import com.hivemq.client.mqtt.mqtt5.message.publish.Mqtt5WillPublish
 import kotlinx.coroutines.channels.Channel
@@ -139,10 +140,15 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
         }
     }
 
-    /** Closes the connection for good, also when it is currently waiting to reconnect. */
+    /**
+     * Closes the connection for good, also when it is currently waiting to reconnect. The broker
+     * publishes our will ("offline"): on a normal disconnect it would drop it, and the retained
+     * "online" would stay on the status topic of a stopped app or a prefix no longer in use.
+     */
     fun disconnect() {
         closed = true
         client?.disconnectWith()
+            ?.reasonCode(Mqtt5DisconnectReasonCode.DISCONNECT_WITH_WILL_MESSAGE)
             ?.sessionExpiryInterval(0)
             ?.send()
         client = null

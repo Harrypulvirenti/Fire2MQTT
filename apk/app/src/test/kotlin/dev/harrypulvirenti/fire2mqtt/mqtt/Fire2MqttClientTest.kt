@@ -23,6 +23,8 @@ class Fire2MqttClientTest {
         val port = server.localPort
         val connects = AtomicInteger()
         val open = AtomicInteger()
+        /** Reason codes of the DISCONNECT packets received. */
+        val disconnects = CopyOnWriteArrayList<Int>()
 
         init {
             thread(isDaemon = true) {
@@ -43,7 +45,12 @@ class Fire2MqttClientTest {
             s.getOutputStream().write(byteArrayOf(0x20, 0x03, 0x00, reason.toByte(), 0x00))
             if (reason != 0) return s.close()
             open.incrementAndGet()
-            try { while (s.getInputStream().read(buf) > 0) Unit } finally { open.decrementAndGet() }
+            try { while (true) {
+                    val n = s.getInputStream().read(buf)
+                    if (n <= 0) break
+                    // DISCONNECT: type, length, reason (left out when it is 0x00).
+                    if (buf[0] == 0xE0.toByte()) disconnects += if (n > 2) buf[2].toInt() else 0
+                } } finally { open.decrementAndGet() }
         }
 
         fun dropClients() = sockets.forEach { runCatching { it.close() } }
@@ -110,6 +117,17 @@ class Fire2MqttClientTest {
         waitUntil { b.connects.get() > before }
         waitUntil { b.open.get() == 0 }
         assertEquals(0, announced.get())
+    }
+
+    @Test fun `disconnect has the broker announce offline`() {
+        val b = FakeBroker(accept = true).also { broker = it }
+        val client = clientFor(b)
+        assertTrue(client.connect())
+        client.disconnect()
+        waitUntil { b.disconnects.isNotEmpty() }
+        // 0x04, "disconnect with will message": a normal disconnect makes the broker drop the
+        // will, which leaves the retained "online" on the status topic for good.
+        assertEquals(listOf(0x04), b.disconnects.toList())
     }
 
     @Test fun `a dropped connection still reconnects`() {
