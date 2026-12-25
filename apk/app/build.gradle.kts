@@ -38,8 +38,8 @@ android {
         targetSdk = 36
         // Keep in lockstep with custom_components/fire2mqtt/manifest.json on every release —
         // HA's update entity compares this versionName against the integration version.
-        versionCode = 25
-        versionName = "0.10.0-beta1"
+        versionCode = 26
+        versionName = "0.10.0-beta2"
     }
 
     signingConfigs {
