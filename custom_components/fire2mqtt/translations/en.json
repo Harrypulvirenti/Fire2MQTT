@@ -98,7 +98,8 @@
       "reconfigure_successful": "Saved. The Fire2MQTT app on the device reconnected with the new settings.",
       "reconfigure_not_provisioned": "Saved, but the device couldn't be reached over ADB, so the Fire2MQTT app wasn't updated. Turn the device on and press Re-provision. {detail}",
       "reconfigure_not_online": "Saved and sent to the device, but the Fire2MQTT app didn't reconnect within {seconds} seconds. If you changed the MQTT user, check the username and password, then open Reconfigure again.",
-      "reconfigure_prefix_not_changed": "Your other changes were saved, but the topic prefix was not changed, because the Fire2MQTT app on the device didn't confirm it ({detail}). Fix that, or set the new prefix in the app first, then change it here again.",
+      "reconfigure_prefix_not_changed": "Your other changes were saved, but the topic prefix was not changed, because the new one couldn't be sent to the device ({detail}). Fix that, or set the new prefix in the app first and keep the device on, then change it here again.",
+      "reconfigure_prefix_not_confirmed": "The new settings were sent to the device, but the Fire2MQTT app didn't reconnect within {seconds} seconds, so Home Assistant kept the old topic prefix. The app may already be using the new one. If you changed the MQTT user, check the username and password. Then open Reconfigure and save the new prefix again to bring them back in sync.",
       "reconfigure_prefix_only": "Saved. The Fire2MQTT app on the device already uses this topic prefix, but nothing was sent to it ({detail}). If you also changed the MQTT user, press Re-provision once the device can be reached over ADB."
     }
   },

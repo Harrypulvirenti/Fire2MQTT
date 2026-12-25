@@ -584,3 +584,44 @@ def test_saved_broker_credentials():
     assert saved_broker_credentials(
         {"broker_username": "tvuser", "broker_password": "tvpass"}
     ) == ("tvuser", "tvpass")
+
+
+async def test_provision_calls_on_launch_right_before_the_launch(
+    hass: HomeAssistant, _patch_adb_imports
+):
+    """Reconfigure counts the app's ``online`` from this call on, so it must come after every
+    other step (the app may still use its old login) and before the config is sent."""
+    device = _patch_adb_imports["device"] = _fake_device({
+        f"pm list packages {FIRE2MQTT_PACKAGE}": f"package:{FIRE2MQTT_PACKAGE}",
+        "dumpsys package": "android.permission.WRITE_SECURE_SETTINGS: granted=true",
+    })
+    sent_before = []
+    await async_provision(
+        hass, "10.0.0.50", _cfg(), on_launch=lambda: sent_before.append(device.shell.call_count)
+    )
+    commands = [c.args[0] for c in device.shell.call_args_list]
+    assert sent_before == [len(commands) - 1]
+    assert commands[-1].startswith("am start ")
+
+
+@pytest.mark.parametrize("installed", [True, False])
+async def test_provision_keep_address_leaves_the_apps_broker_address_alone(
+    hass: HomeAssistant, _patch_adb_imports, installed
+):
+    """The app may use another address than HA's MQTT integration, or TLS. A freshly installed
+    app has no address yet, so it still gets HA's."""
+    device = _patch_adb_imports["device"] = _fake_device({
+        f"pm list packages {FIRE2MQTT_PACKAGE}": (
+            f"package:{FIRE2MQTT_PACKAGE}" if installed else ""
+        ),
+        "dumpsys package": "android.permission.WRITE_SECURE_SETTINGS: granted=true",
+    })
+    with patch(
+        "custom_components.fire2mqtt.adb_provision._async_install_latest_apk", AsyncMock()
+    ):
+        await async_provision(hass, "10.0.0.50", _cfg(), keep_address=True)
+    launch = device.shell.call_args_list[-1].args[0]
+    for extra in ("broker_host", "broker_port", "use_tls"):
+        assert (f"--es {extra} " in launch) is not installed
+    for extra in ("broker_username", "broker_password", "topic_prefix", "device_id"):
+        assert f"--es {extra} " in launch

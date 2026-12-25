@@ -87,6 +87,8 @@ _LOCAL_ONLY_HOSTS = frozenset(
 _STATUS_TIMEOUT = 4.0
 # How long Reconfigure waits for the app to reconnect after re-provisioning.
 _RECONFIGURE_ONLINE_TIMEOUT = 15.0
+# How long it must then stay online, see _async_reprovision.
+_RECONFIGURE_SETTLE = 2.0
 
 
 def _device_ip(entry) -> str | None:
@@ -256,8 +258,8 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
         """Change the topic prefix and the optional dedicated broker user, then re-provision.
 
         The device is re-provisioned over ADB on save, so both changes reach the app at once.
-        The entry is saved even when that fails (the device may be off): the next Re-provision
-        or Update pushes the saved settings.
+        The login is saved even when that fails (the device may be off), and the next
+        Re-provision pushes it. The prefix is saved only once the app is seen using it.
         """
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
@@ -266,7 +268,10 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             prefix = user_input[CONF_TOPIC_PREFIX]
-            custom = user_input.get(CONF_CUSTOM_MQTT_USER) or {}
+            # Without the section the saved login stays; an empty username in it clears the login.
+            custom = user_input.get(
+                CONF_CUSTOM_MQTT_USER, {CONF_BROKER_USERNAME: saved_username}
+            )
             typed_username = custom.get(CONF_BROKER_USERNAME, "").strip()
             typed_password = custom.get(CONF_BROKER_PASSWORD, "")
             if not _PREFIX_RE.match(prefix):
@@ -284,30 +289,30 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
                 else:
                     data.pop(CONF_BROKER_USERNAME, None)
                     data.pop(CONF_BROKER_PASSWORD, None)
-                # Read before saving: saving reloads a loaded entry, which resets the coordinator.
-                host = _device_ip(entry)
-                # Save the login before pushing it, so HA never forgets a login the app holds
-                # (e.g. if HA stops while waiting for the app to reconnect).
-                self.hass.config_entries.async_update_entry(entry, data=data)
-                old_prefix = data.get(CONF_TOPIC_PREFIX, DEFAULT_TOPIC_PREFIX)
-                reason, placeholders = await self._async_reprovision(
-                    host, {**data, CONF_TOPIC_PREFIX: prefix}
-                )
-                if prefix != old_prefix:
-                    if reason == "reconfigure_not_provisioned" and await self._async_app_uses(
-                        prefix, data[CONF_DEVICE_ID]
-                    ):
-                        # Set in the app by hand (no ADB needed), or typed wrong here at setup.
-                        reason = "reconfigure_prefix_only"
-                    if reason in ("reconfigure_successful", "reconfigure_prefix_only"):
-                        self.hass.config_entries.async_update_entry(
-                            entry, data={**data, CONF_TOPIC_PREFIX: prefix}
-                        )
-                    else:
+                try:
+                    reason, placeholders = await self._async_reprovision(
+                        _device_ip(entry), {**data, CONF_TOPIC_PREFIX: prefix}
+                    )
+                    if prefix != data.get(CONF_TOPIC_PREFIX, DEFAULT_TOPIC_PREFIX):
                         # HA learns the device's IP from what the app publishes under the
-                        # prefix. Listening on one the app isn't known to use would lose
-                        # the IP, and with it Re-provision and Reconfigure.
-                        reason = "reconfigure_prefix_not_changed"
+                        # prefix. Listening on one the app isn't known to use would lose the
+                        # IP, and with it Re-provision and Reconfigure.
+                        if reason == "reconfigure_not_online":
+                            reason = "reconfigure_prefix_not_confirmed"
+                        elif reason == "reconfigure_not_provisioned":
+                            # The app may have been set by hand (no ADB needed), or the
+                            # prefix typed wrong here at setup.
+                            reason = (
+                                "reconfigure_prefix_only"
+                                if await self._async_app_uses(prefix, data[CONF_DEVICE_ID])
+                                else "reconfigure_prefix_not_changed"
+                            )
+                        if reason in ("reconfigure_successful", "reconfigure_prefix_only"):
+                            data[CONF_TOPIC_PREFIX] = prefix
+                finally:
+                    # Saved once, since every save reloads a loaded entry. In a finally, so HA
+                    # never forgets a login the app may hold, e.g. if HA stops while waiting.
+                    self.hass.config_entries.async_update_entry(entry, data=data)
                 if entry.state is not ConfigEntryState.LOADED:
                     # A loaded entry is reloaded by its update listener when saved.
                     self.hass.config_entries.async_schedule_reload(entry.entry_id)
@@ -355,8 +360,8 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
         """Push ``data``'s settings to the device over ADB and wait for the app to reconnect.
 
         Returns the abort reason and its placeholders: ``reconfigure_successful`` once the app
-        published a live ``online`` on its status topic (proof it connected with the new
-        settings), ``reconfigure_not_online`` if it didn't in time, or
+        published a live ``online`` on its status topic after the settings were sent (proof it
+        connected with them), ``reconfigure_not_online`` if it didn't in time, or
         ``reconfigure_not_provisioned`` if nothing could be pushed.
         """
         # Imported here so the adb_shell dependency only loads when provisioning is used.
@@ -381,16 +386,24 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
                 "detail": "No MQTT broker is configured in Home Assistant."
             }
 
-        online: asyncio.Future[bool] = self.hass.loop.create_future()
+        online = asyncio.Event()
+        sent = False
+
+        @callback
+        def _on_launch() -> None:
+            nonlocal sent
+            sent = True
 
         @callback
         def _on_status(msg: mqtt.ReceiveMessage) -> None:
-            # The status topic is retained: the copy delivered on subscribe predates this
-            # re-provision, so only a live message proves the app reconnected.
-            if msg.retain or online.done():
+            # Neither the retained copy delivered on subscribe nor the app reconnecting while
+            # ADB is still preparing says anything about the settings being sent.
+            if not sent or msg.retain:
                 return
             if msg.payload.strip().lower() == "online":
-                online.set_result(True)
+                online.set()
+            else:
+                online.clear()
 
         try:
             unsub = await mqtt.async_subscribe(
@@ -400,58 +413,62 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
             return "reconfigure_not_provisioned", {"detail": str(err)}
         try:
             try:
-                await async_provision(self.hass, host, config, ADB_PORT)
+                # keep_address: only the login and prefix are edited here, and the app may reach
+                # the broker on another address than HA does, or over TLS.
+                await async_provision(
+                    self.hass, host, config, ADB_PORT, on_launch=_on_launch, keep_address=True
+                )
             except ProvisionError as err:
                 return "reconfigure_not_provisioned", {"detail": str(err)}
             except Exception as err:  # noqa: BLE001 — the entry must still be saved
                 # Only the ADB connect step maps errors to ProvisionError; a device that drops
                 # off later (e.g. during a shell command) raises adb-shell or OS errors.
                 _LOGGER.warning("Fire2MQTT: re-provisioning during reconfigure failed", exc_info=True)
-                return "reconfigure_not_provisioned", {"detail": str(err) or type(err).__name__}
+                if not sent:
+                    return "reconfigure_not_provisioned", {
+                        "detail": str(err) or type(err).__name__
+                    }
+                # The app may have the settings; whether it comes online decides.
+            deadline = self.hass.loop.time() + _RECONFIGURE_ONLINE_TIMEOUT
             try:
-                await asyncio.wait_for(
-                    asyncio.shield(online), timeout=_RECONFIGURE_ONLINE_TIMEOUT
-                )
+                while True:
+                    await asyncio.wait_for(online.wait(), deadline - self.hass.loop.time())
+                    # Launching an app that wasn't running can restart its service with the old
+                    # login first; it goes offline again once it applies the new settings.
+                    await asyncio.sleep(_RECONFIGURE_SETTLE)
+                    if online.is_set():
+                        break
             except asyncio.TimeoutError:
-                seconds = int(_RECONFIGURE_ONLINE_TIMEOUT)
                 return "reconfigure_not_online", {
-                    "seconds": str(seconds),
-                    "detail": (
-                        f"The app didn't reconnect within {seconds} seconds; check the MQTT "
-                        "username and password."
-                    ),
+                    "seconds": str(int(_RECONFIGURE_ONLINE_TIMEOUT))
                 }
             return "reconfigure_successful", {}
         finally:
             unsub()
 
     async def _async_app_uses(self, prefix: str, device_id: str) -> bool:
-        """Whether the app publishes (or last published) under ``prefix``."""
+        """Whether the app is online under ``prefix``. An "offline" doesn't count: it may be
+        left over from a prefix the app no longer uses."""
         try:
-            return bool(await self._async_app_status(prefix, device_id))
+            return await self._check_apk_reachable(prefix, device_id)
         except HomeAssistantError:  # MQTT isn't available
             return False
 
     async def _check_apk_reachable(self, prefix: str, device_id: str) -> bool:
-        """Return True if the app's status on this prefix is 'online'."""
-        return await self._async_app_status(prefix, device_id) == "online"
-
-    async def _async_app_status(self, prefix: str, device_id: str) -> str | None:
-        """The app's status under ``prefix`` (retained, so also for a device that is off), or
-        None if nothing arrives in time: the app has never used this prefix."""
+        """Subscribe to LWT topic for up to 4 seconds; return True if 'online' received."""
         topic = TOPIC_STATUS.format(prefix=prefix, device_id=device_id)
-        result: asyncio.Future[str] = self.hass.loop.create_future()
+        result: asyncio.Future[bool] = self.hass.loop.create_future()
 
         @callback
         def _on_status(msg: mqtt.ReceiveMessage) -> None:
             if not result.done():
-                result.set_result(msg.payload.strip().lower())
+                result.set_result(msg.payload.strip().lower() == "online")
 
         unsub = await mqtt.async_subscribe(self.hass, topic, _on_status)
         try:
             return await asyncio.wait_for(asyncio.shield(result), timeout=_STATUS_TIMEOUT)
         except asyncio.TimeoutError:
-            return None
+            return False
         finally:
             unsub()
 

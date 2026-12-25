@@ -19,7 +19,7 @@ import logging
 import os
 import shlex
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -104,22 +104,28 @@ class ProvisionResult:
     notes: list[str] = field(default_factory=list)
 
 
-def _build_launch_cmd(component: str, config: BrokerConfig) -> str:
+def _build_launch_cmd(component: str, config: BrokerConfig, with_address: bool = True) -> str:
     """Build the ``am start`` command that launches the app with broker config as extras.
 
     Every value is ``shlex.quote``d because passwords may contain spaces or shell
     metacharacters. All extras are passed as strings (``--es``); the app parses them
     (see the APK's ProvisioningExtras). Pure + side-effect free so it's unit-testable.
+    ``with_address=False`` leaves out where the broker is; the app keeps what it has for any
+    missing extra.
     """
     extras = {
-        EXTRA_BROKER_HOST: config.host,
-        EXTRA_BROKER_PORT: str(config.port),
         EXTRA_BROKER_USERNAME: config.username,
         EXTRA_BROKER_PASSWORD: config.password,
         EXTRA_TOPIC_PREFIX: config.topic_prefix,
         EXTRA_DEVICE_ID: config.device_id,
-        EXTRA_USE_TLS: "true" if config.use_tls else "false",
     }
+    if with_address:
+        extras = {
+            EXTRA_BROKER_HOST: config.host,
+            EXTRA_BROKER_PORT: str(config.port),
+            EXTRA_USE_TLS: "true" if config.use_tls else "false",
+            **extras,
+        }
     parts = ["am", "start", "-n", component]
     for key, value in extras.items():
         parts += ["--es", key, shlex.quote(value)]
@@ -314,8 +320,15 @@ async def async_provision(
     host: str,
     config: BrokerConfig,
     port: int = ADB_PORT,
+    on_launch: Callable[[], None] | None = None,
+    keep_address: bool = False,
 ) -> ProvisionResult:
-    """Install + grant + launch (with broker config) over ADB. Raises :class:`ProvisionError`."""
+    """Install + grant + launch (with broker config) over ADB. Raises :class:`ProvisionError`.
+
+    ``on_launch`` is called right before the config is sent: until then, the app can only be
+    connected with its old settings. ``keep_address`` leaves an app that was already installed
+    on the broker address, port and TLS setting it has.
+    """
     device = await _async_connect_device(hass, host, port)
 
     result = ProvisionResult()
@@ -342,7 +355,11 @@ async def async_provision(
         await _async_grant_usage_access(device)
         # Launch with the broker config as intent extras so the app stores it without the
         # user typing anything on the TV; this also runs SecureSettingsManager.ensureAllEnabled().
-        await device.shell(_build_launch_cmd(FIRE2MQTT_LAUNCH_COMPONENT, config))
+        if on_launch is not None:
+            on_launch()
+        await device.shell(_build_launch_cmd(
+            FIRE2MQTT_LAUNCH_COMPONENT, config, with_address=result.installed or not keep_address
+        ))
         result.launched = True
         return result
     finally:

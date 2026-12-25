@@ -201,7 +201,7 @@ After setup, open **Configure** on the integration to adjust:
 - **Enabled apps**: choose which of the 16 curated apps appear in the source list and get launch buttons. Useful if you want fewer entities or don't have certain apps installed.
 - **Idle timeout** (1–120 min, default 10 min): how long the stick can sit on the home screen launcher before the media player state switches from `idle` to `off`.
 - **State detection rules override**: advanced option to supply a custom JSON ruleset that overrides or extends the built-in playback state detection for a specific app.
-- **Reconfigure**: update the MQTT topic prefix, or set a **custom MQTT user** for the app, without removing and re-adding the device. Saving re-provisions the device over ADB and waits for the app to reconnect, so you see right away whether the new settings work. Without ADB, set the topic prefix in the app first, then enter the same one here.
+- **Reconfigure**: update the MQTT topic prefix, or set a **custom MQTT user** for the app, without removing and re-adding the device. Saving re-provisions the device over ADB and waits for the app to reconnect, so you see right away whether the new settings work. The app keeps its own broker address and TLS setting. Without ADB, set the topic prefix in the app first, then enter the same one here while the device is on.
 
 ### Using a dedicated MQTT user
 
