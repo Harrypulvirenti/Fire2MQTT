@@ -5,7 +5,7 @@ import android.content.Intent
 /**
  * Broker settings handed to the app by Home Assistant's ADB provisioning step.
  *
- * The integration launches [dev.harrypulvirenti.fire2mqtt.ui.MainActivity] with these
+ * The integration launches [ProvisioningExtras.PROVISION_ENTRY] with these
  * values as Intent extras (see `custom_components/fire2mqtt/const.py` `EXTRA_*` and
  * `adb_provision._build_launch_cmd`), so the user configures the broker once in Home
  * Assistant instead of typing it on the TV remote. Fields are null when the matching
@@ -19,7 +19,16 @@ data class ProvisioningConfig(
     val deviceId: String? = null,
     val topicPrefix: String? = null,
     val useTls: Boolean? = null,
-)
+) {
+    /**
+     * A saved login belongs to the broker it was entered for. When [host] differs from
+     * [savedHost], login fields that weren't provided are blanked instead of left as saved, so
+     * the old login is never sent to a new address.
+     */
+    fun withoutLoginReuse(savedHost: String): ProvisioningConfig =
+        if (host == null || host == savedHost) this
+        else copy(username = username.orEmpty(), password = password.orEmpty())
+}
 
 /**
  * Parses the launch-intent wire contract. The extra keys here are the APK half of the
@@ -27,6 +36,13 @@ data class ProvisioningConfig(
  * arrive as strings (`am start --es`); [port] and [useTls] are parsed from those strings.
  */
 object ProvisioningExtras {
+    /**
+     * The only entry whose extras are trusted: an alias of MainActivity that the manifest
+     * protects with a permission the adb shell holds and ordinary apps can't get. MainActivity
+     * itself is the launcher entry, which any installed app can start with extras of its choosing.
+     */
+    const val PROVISION_ENTRY = "dev.harrypulvirenti.fire2mqtt.ui.ProvisionActivity"
+
     const val EXTRA_BROKER_HOST = "broker_host"
     const val EXTRA_BROKER_PORT = "broker_port"
     const val EXTRA_BROKER_USERNAME = "broker_username"
@@ -54,9 +70,12 @@ object ProvisioningExtras {
         )
     }
 
-    /** Intent adapter over [parse]; reads each known extra as a string. */
+    /**
+     * Intent adapter over [parse]; reads each known extra as a string. Null unless the intent
+     * came in through [PROVISION_ENTRY].
+     */
     fun parse(intent: Intent?): ProvisioningConfig? {
-        if (intent == null) return null
+        if (intent?.component?.className != PROVISION_ENTRY) return null
         return parse(KEYS.associateWith { intent.getStringExtra(it) })
     }
 }

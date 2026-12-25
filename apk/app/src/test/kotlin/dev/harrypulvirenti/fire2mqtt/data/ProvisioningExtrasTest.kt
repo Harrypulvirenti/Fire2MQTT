@@ -1,5 +1,6 @@
 package dev.harrypulvirenti.fire2mqtt.data
 
+import android.content.Intent
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_BROKER_HOST
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_BROKER_PASSWORD
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_BROKER_PORT
@@ -7,9 +8,14 @@ import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_BROKER_USERNA
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_DEVICE_ID
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_TOPIC_PREFIX
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_USE_TLS
+import io.mockk.every
+import io.mockk.mockk
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
+import org.w3c.dom.Element
 
 class ProvisioningExtrasTest {
 
@@ -58,5 +64,63 @@ class ProvisioningExtrasTest {
         assertEquals(true, ProvisioningExtras.parse(mapOf(EXTRA_USE_TLS to "TRUE"))!!.useTls)
         assertEquals(false, ProvisioningExtras.parse(mapOf(EXTRA_USE_TLS to "false"))!!.useTls)
         assertEquals(false, ProvisioningExtras.parse(mapOf(EXTRA_USE_TLS to "garbage"))!!.useTls)
+    }
+
+    // ── who may provision ────────────────────────────────────────────────────
+
+    private fun intent(componentClass: String?): Intent = mockk {
+        every { component } returns componentClass?.let { name -> mockk { every { className } returns name } }
+        every { getStringExtra(any()) } returns null
+        every { getStringExtra(EXTRA_BROKER_HOST) } returns "192.168.1.10"
+    }
+
+    @Test fun `extras are read when launched through the protected entry`() {
+        assertEquals("192.168.1.10", ProvisioningExtras.parse(intent(ProvisioningExtras.PROVISION_ENTRY))?.host)
+    }
+
+    @Test fun `extras on the launcher activity are ignored`() {
+        // Any installed app can start MainActivity with extras of its choosing.
+        assertNull(ProvisioningExtras.parse(intent("dev.harrypulvirenti.fire2mqtt.ui.MainActivity")))
+        assertNull(ProvisioningExtras.parse(intent(null)))
+        assertNull(ProvisioningExtras.parse(null as Intent?))
+    }
+
+    @Test fun `the manifest protects the provisioning entry with a permission only adb holds`() {
+        val ns = "http://schemas.android.com/apk/res/android"
+        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
+        val aliases = doc.getElementsByTagName("activity-alias")
+        val alias = (0 until aliases.length).map { aliases.item(it) as Element }.single {
+            "dev.harrypulvirenti.fire2mqtt" + it.getAttributeNS(ns, "name") == ProvisioningExtras.PROVISION_ENTRY
+        }
+        assertEquals("android.permission.DUMP", alias.getAttributeNS(ns, "permission"))
+        assertEquals("true", alias.getAttributeNS(ns, "exported"))
+        assertEquals(".ui.MainActivity", alias.getAttributeNS(ns, "targetActivity"))
+    }
+
+    // ── a saved login never follows a new broker address ─────────────────────
+
+    @Test fun `a new host without a login drops the saved one`() {
+        val cfg = ProvisioningConfig(host = "evil.example").withoutLoginReuse(savedHost = "192.168.1.10")
+        assertEquals("", cfg.username)
+        assertEquals("", cfg.password)
+    }
+
+    @Test fun `a new host with only a username drops the saved password`() {
+        val cfg = ProvisioningConfig(host = "new", username = "u").withoutLoginReuse(savedHost = "old")
+        assertEquals("u", cfg.username)
+        assertEquals("", cfg.password)
+    }
+
+    @Test fun `a new host with its own login keeps that login`() {
+        val cfg = ProvisioningConfig(host = "new", username = "u", password = "p")
+        assertEquals(cfg, cfg.withoutLoginReuse(savedHost = "old"))
+    }
+
+    @Test fun `the same or an absent host leaves the saved login alone`() {
+        val same = ProvisioningConfig(host = "h", port = 1884)
+        assertEquals(same, same.withoutLoginReuse(savedHost = "h"))
+        val none = ProvisioningConfig(topicPrefix = "p")
+        assertEquals(none, none.withoutLoginReuse(savedHost = "h"))
     }
 }

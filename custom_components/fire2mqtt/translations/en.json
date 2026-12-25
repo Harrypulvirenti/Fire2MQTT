@@ -74,7 +74,8 @@
       "signature_mismatch": "The installed app was signed with a different key than this APK. Uninstall the existing app (adb uninstall dev.harrypulvirenti.fire2mqtt) and try again.",
       "grant_failed": "WRITE_SECURE_SETTINGS could not be granted on this Fire OS build. You'll need to enable permissions manually.",
       "download_failed": "Could not download the APK from GitHub releases. {detail}",
-      "no_apk_asset": "The latest GitHub release has no APK attached."
+      "no_apk_asset": "The latest GitHub release has no APK attached.",
+      "launch_failed": "The app is installed, but the device refused to start it with the broker settings. Update the app and try again."
     },
     "abort": {
       "mqtt_not_configured": "The MQTT integration must be configured before setting up Fire2MQTT.",

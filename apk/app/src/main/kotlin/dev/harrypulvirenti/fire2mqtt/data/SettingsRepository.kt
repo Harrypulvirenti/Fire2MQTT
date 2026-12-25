@@ -107,10 +107,12 @@ class SettingsRepository(private val context: Context) {
     /**
      * Apply broker settings pushed by HA's ADB provisioning. Writes only the fields that were
      * actually provided (non-null), in a single edit, so absent extras leave existing values
-     * untouched. See [ProvisioningConfig].
+     * untouched, except that a new host never inherits the saved login (see
+     * [ProvisioningConfig.withoutLoginReuse]).
      */
-    suspend fun applyProvisioning(config: ProvisioningConfig) {
+    suspend fun applyProvisioning(provided: ProvisioningConfig) {
         context.settingsDataStore.edit { prefs ->
+            val config = provided.withoutLoginReuse(savedHost = prefs[KEY_HOST] ?: DEFAULT_HOST)
             config.host?.let { prefs[KEY_HOST] = it }
             config.port?.let { prefs[KEY_PORT] = it.toString() }
             config.username?.let { prefs[KEY_USERNAME] = it }

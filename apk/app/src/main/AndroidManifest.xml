@@ -59,6 +59,15 @@
             </intent-filter>
         </activity>
 
+        <!-- Entry for HA's ADB provisioning, the only one whose broker extras are accepted (see
+             ProvisioningExtras). The adb shell holds DUMP; ordinary apps can't get it, so no other
+             app on the device can point Fire2MQTT, and its saved login, at another broker. -->
+        <activity-alias
+            android:name=".ui.ProvisionActivity"
+            android:targetActivity=".ui.MainActivity"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
         <!-- Foreground service -->
         <service
             android:name=".service.Fire2MqttService"
