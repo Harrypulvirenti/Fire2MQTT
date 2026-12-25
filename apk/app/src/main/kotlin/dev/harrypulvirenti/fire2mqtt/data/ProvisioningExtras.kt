@@ -1,6 +1,9 @@
 package dev.harrypulvirenti.fire2mqtt.data
 
 import android.content.Intent
+import co.touchlab.kermit.Logger
+
+private val logger = Logger.withTag("Fire2MQTT/Provisioning")
 
 /**
  * Broker settings handed to the app by Home Assistant's ADB provisioning step.
@@ -72,10 +75,21 @@ object ProvisioningExtras {
 
     /**
      * Intent adapter over [parse]; reads each known extra as a string. Null unless the intent
-     * came in through [PROVISION_ENTRY].
+     * came in through [PROVISION_ENTRY]; settings sent elsewhere are ignored with a warning,
+     * since that is also what an integration older than this entry does.
      */
     fun parse(intent: Intent?): ProvisioningConfig? {
-        if (intent?.component?.className != PROVISION_ENTRY) return null
+        if (intent == null) return null
+        if (intent.component?.className != PROVISION_ENTRY) {
+            // Reading extras can throw on a crafted Parcelable, and any app can get here.
+            if (runCatching { KEYS.any(intent::hasExtra) }.getOrDefault(false)) {
+                logger.w {
+                    "Ignored broker settings from an unprotected launch. If Home Assistant sent " +
+                        "them, update the Fire2MQTT integration and re-provision."
+                }
+            }
+            return null
+        }
         return parse(KEYS.associateWith { intent.getStringExtra(it) })
     }
 }

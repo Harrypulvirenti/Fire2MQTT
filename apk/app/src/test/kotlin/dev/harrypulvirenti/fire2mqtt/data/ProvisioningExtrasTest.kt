@@ -8,11 +8,15 @@ import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_BROKER_USERNA
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_DEVICE_ID
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_TOPIC_PREFIX
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningExtras.EXTRA_USE_TLS
+import co.touchlab.kermit.LogWriter
+import co.touchlab.kermit.Logger
+import co.touchlab.kermit.Severity
 import io.mockk.every
 import io.mockk.mockk
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 import org.w3c.dom.Element
@@ -72,6 +76,20 @@ class ProvisioningExtrasTest {
         every { component } returns componentClass?.let { name -> mockk { every { className } returns name } }
         every { getStringExtra(any()) } returns null
         every { getStringExtra(EXTRA_BROKER_HOST) } returns "192.168.1.10"
+        every { hasExtra(any()) } returns false
+        every { hasExtra(EXTRA_BROKER_HOST) } returns true
+    }
+
+    private fun warningsFrom(block: () -> Unit): List<String> {
+        val messages = mutableListOf<String>()
+        val before = Logger.config.logWriterList
+        Logger.setLogWriters(object : LogWriter() {
+            override fun log(severity: Severity, message: String, tag: String, throwable: Throwable?) {
+                if (severity == Severity.Warn) messages += message
+            }
+        })
+        try { block() } finally { Logger.setLogWriters(before) }
+        return messages
     }
 
     @Test fun `extras are read when launched through the protected entry`() {
@@ -83,6 +101,32 @@ class ProvisioningExtrasTest {
         assertNull(ProvisioningExtras.parse(intent("dev.harrypulvirenti.fire2mqtt.ui.MainActivity")))
         assertNull(ProvisioningExtras.parse(intent(null)))
         assertNull(ProvisioningExtras.parse(null as Intent?))
+    }
+
+    @Test fun `ignored extras leave a warning without their values`() {
+        // An integration that predates the protected entry still sends the extras here.
+        val warnings = warningsFrom {
+            ProvisioningExtras.parse(intent("dev.harrypulvirenti.fire2mqtt.ui.MainActivity"))
+        }
+        assertEquals(1, warnings.size)
+        assertFalse("192.168.1.10" in warnings.single())
+    }
+
+    @Test fun `a normal launch leaves no warning`() {
+        val launcher = mockk<Intent> {
+            every { component } returns mockk { every { className } returns "dev.harrypulvirenti.fire2mqtt.ui.MainActivity" }
+            every { hasExtra(any()) } returns false
+        }
+        assertEquals(emptyList<String>(), warningsFrom { ProvisioningExtras.parse(launcher) })
+    }
+
+    @Test fun `an intent whose extras can't be read is ignored`() {
+        // A crafted Parcelable makes any extras access throw; that must not crash the app.
+        val broken = mockk<Intent> {
+            every { component } returns mockk { every { className } returns "dev.harrypulvirenti.fire2mqtt.ui.MainActivity" }
+            every { hasExtra(any()) } throws RuntimeException("bad parcel")
+        }
+        assertNull(ProvisioningExtras.parse(broken))
     }
 
     @Test fun `the manifest protects the provisioning entry with a permission only adb holds`() {
