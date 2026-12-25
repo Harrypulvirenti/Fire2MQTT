@@ -85,7 +85,7 @@ fun SetupDashboard(
             .padding(horizontal = Fire2MqttTheme.focus.safeX, vertical = Fire2MqttTheme.focus.safeY),
     ) {
         Column(Modifier.fillMaxSize()) {
-            Header(state.connection, state.isServiceRunning)
+            Header(state.connection)
             Spacer(Modifier.height(20.dp))
 
             Row(Modifier.weight(1f).fillMaxWidth()) {
@@ -163,30 +163,37 @@ fun SetupDashboard(
                         ConnectionStatus(state.connection, state.connectionMessage.resolve())
                         Spacer(Modifier.height(14.dp))
                         SecondaryButton(
-                            text = if (state.connection == ConnState.Testing)
+                            text = if (state.testing)
                                 stringResource(R.string.btn_test_connection_testing)
                             else stringResource(R.string.btn_test_connection),
-                            testing = state.connection == ConnState.Testing,
+                            testing = state.testing,
                             onClick = onTestConnection,
                         )
                         Spacer(Modifier.height(14.dp))
                         PrimaryButton(
                             text = if (state.isServiceRunning) stringResource(R.string.btn_stop_service)
                             else stringResource(R.string.btn_start_service),
-                            enabled = state.isServiceRunning || state.canStart,
+                            enabled = state.serviceButtonEnabled,
                             onClick = { if (state.isServiceRunning) onStopService() else onStartService() },
                         )
-                        if (!state.canStart && !state.isServiceRunning) {
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                if (state.connection != ConnState.Connected)
-                                    stringResource(R.string.helper_test_to_enable)
-                                else stringResource(R.string.helper_grant_to_enable),
-                                color = c.text4, style = Fire2MqttTheme.type.body,
-                                modifier = Modifier.fillMaxWidth(),
-                                textAlign = TextAlign.Center,
-                            )
+                        // Keep both buttons and the permissions below them in place during updates.
+                        Spacer(Modifier.height(12.dp))
+                        val feedback = when {
+                            state.isServiceRunning -> state.probeMessage?.let {
+                                stringResource(R.string.probe_result, it.resolve())
+                            }.orEmpty()
+                            state.canStart -> ""
+                            state.connection == ConnState.Connected ->
+                                stringResource(R.string.helper_grant_to_enable)
+                            else -> stringResource(R.string.helper_test_to_enable)
                         }
+                        Text(
+                            feedback, minLines = 2,
+                            color = if (state.isServiceRunning) c.text3 else c.text4,
+                            style = Fire2MqttTheme.type.body,
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center,
+                        )
                     }
                     Card {
                         Row(

@@ -49,7 +49,13 @@
     <string name="msg_timed_out">Tiempo de espera agotado al conectar a %1$s:%2$d.</string>
     <string name="msg_bad_host">No se puede resolver \'%1$s\' — usa una IP de la red local.</string>
     <string name="msg_no_host">No hay host de broker definido — añade uno primero.</string>
-    <string name="msg_failed">Error de conexión: %1$s</string>
+    <string name="connecting">Conectando</string>
+    <string name="reconnecting">Reconectando</string>
+    <string name="login_refused">Acceso denegado</string>
+    <string name="broker_unreachable">Broker inaccesible</string>
+    <string name="msg_connecting_live">Esperando al broker.</string>
+    <string name="msg_retrying">Se reintentará automáticamente.</string>
+    <string name="probe_result">Resultado de la prueba: %1$s</string>
     <string name="msg_publishing">Publicando el estado de la Fire TV en vivo.</string>
     <string name="msg_service_stopped">Servicio detenido.</string>
 

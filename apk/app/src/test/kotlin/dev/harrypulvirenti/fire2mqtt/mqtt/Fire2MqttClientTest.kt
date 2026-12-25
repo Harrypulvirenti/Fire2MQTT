@@ -78,6 +78,35 @@ class Fire2MqttClientTest {
         assertTrue(condition())
     }
 
+    @Test fun refusedLoginRecoversAfterCorrection() {
+        val b = FakeBroker(accept = false).also { broker = it }
+        val events = CopyOnWriteArrayList<BrokerStatus>()
+        val client = clientFor(b)
+        client.onStatus = { events += it }
+        try {
+            assertFalse(client.connect())
+            assertEquals(BrokerStatus.LoginRefused, events.lastOrNull())
+            b.accept = true
+            assertTrue(client.connect())
+            assertEquals(BrokerStatus.Publishing, events.last())
+        } finally { client.disconnect() }
+    }
+
+    @Test fun unreachableBrokerDoesNotShowPublishing() {
+        val b = FakeBroker(accept = true)
+        b.close()
+        val client = clientFor(b)
+        val events = CopyOnWriteArrayList<BrokerStatus>()
+        client.onStatus = { events += it }
+        assertFalse(client.connect())
+        assertEquals(BrokerStatus.Unreachable, events.lastOrNull())
+    }
+
+    @Test fun connectionFailuresDoNotExposeCredentials() {
+        val error = java.util.concurrent.ExecutionException(java.io.IOException("synthetic-user synthetic-password"))
+        assertEquals("IOException", error.safeReason())
+    }
+
     @Test fun `a refused connect does not keep retrying on its own`() {
         val b = FakeBroker(accept = false).also { broker = it }
         assertFalse(clientFor(b).connect())
@@ -89,10 +118,12 @@ class Fire2MqttClientTest {
     /** Connected once, then dropped and refused, so auto-reconnect is running. */
     private fun reconnectingClient(b: FakeBroker): Fire2MqttClient {
         val client = clientFor(b)
+        val events = CopyOnWriteArrayList<BrokerStatus>()
+        client.onStatus = { events += it }
         assertTrue(client.connect())
         b.accept = false
         b.dropClients()
-        waitUntil { b.connects.get() >= 2 }
+        waitUntil { events.lastOrNull() == BrokerStatus.LoginRefused }
         return client
     }
 
@@ -109,6 +140,8 @@ class Fire2MqttClientTest {
     @Test fun `a late reconnect after disconnect does not stay connected`() {
         val b = FakeBroker(accept = true).also { broker = it }
         val client = reconnectingClient(b)
+        val events = CopyOnWriteArrayList<BrokerStatus>()
+        client.onStatus = { events += it }
         val announced = AtomicInteger()
         client.setOnConnected { announced.incrementAndGet() }
         client.disconnect()
@@ -117,6 +150,7 @@ class Fire2MqttClientTest {
         waitUntil { b.connects.get() > before }
         waitUntil { b.open.get() == 0 }
         assertEquals(0, announced.get())
+        assertTrue(events.isEmpty())
     }
 
     @Test fun `disconnect has the broker announce offline`() {
@@ -133,9 +167,14 @@ class Fire2MqttClientTest {
     @Test fun `a dropped connection still reconnects`() {
         val b = FakeBroker(accept = true).also { broker = it }
         val client = clientFor(b)
-        assertTrue(client.connect())
-        b.dropClients()
-        waitUntil { b.connects.get() >= 2 }
-        client.disconnect()
+        val events = CopyOnWriteArrayList<BrokerStatus>()
+        client.onStatus = { events += it }
+        try {
+            assertTrue(client.connect())
+            b.dropClients()
+            waitUntil { b.connects.get() >= 2 }
+            waitUntil { events.lastOrNull() == BrokerStatus.Publishing }
+            assertEquals(listOf(BrokerStatus.Publishing, BrokerStatus.Reconnecting, BrokerStatus.Publishing), events)
+        } finally { client.disconnect() }
     }
 }

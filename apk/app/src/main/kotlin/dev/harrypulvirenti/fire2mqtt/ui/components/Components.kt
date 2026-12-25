@@ -196,7 +196,7 @@ fun BrandMark() {
 }
 
 @Composable
-fun Header(connection: ConnState, isRunning: Boolean) {
+fun Header(connection: ConnState) {
     val c = Fire2MqttTheme.colors
     Row(
         Modifier.fillMaxWidth(),
@@ -222,7 +222,7 @@ fun Header(connection: ConnState, isRunning: Boolean) {
                 )
             }
         }
-        GlobalStatusBadge(connection, isRunning)
+        GlobalStatusBadge(connection)
     }
 }
 
@@ -237,14 +237,9 @@ private fun appVersionName(): String? {
 }
 
 @Composable
-private fun GlobalStatusBadge(connection: ConnState, isRunning: Boolean) {
+private fun GlobalStatusBadge(connection: ConnState) {
     val c = Fire2MqttTheme.colors
-    val (label, color) = when {
-        isRunning || connection == ConnState.Running -> stringResource(R.string.status_running) to c.green
-        connection == ConnState.Connected -> stringResource(R.string.status_connected) to c.green
-        connection == ConnState.Testing -> stringResource(R.string.status_testing) to c.amber
-        else -> stringResource(R.string.status_disconnected) to c.text3
-    }
+    val (label, color) = connectionStyle(connection)
     Row(
         Modifier
             .clip(CircleShape)
@@ -656,15 +651,21 @@ fun TopicPreview(prefix: String, deviceId: String) {
  * ──────────────────────────────────────────────────────────────────────── */
 
 @Composable
+private fun connectionStyle(connection: ConnState): Pair<String, Color> {
+    val c = Fire2MqttTheme.colors
+    val color = when (connection) {
+        ConnState.Running, ConnState.Connected -> c.green
+        ConnState.Testing, ConnState.Connecting, ConnState.Reconnecting -> c.amber
+        ConnState.LoginRefused, ConnState.Unreachable, ConnState.Failed -> c.red
+        ConnState.Disconnected -> c.text2
+    }
+    return stringResource(connection.label) to color
+}
+
+@Composable
 fun ConnectionStatus(connection: ConnState, message: String) {
     val c = Fire2MqttTheme.colors
-    val (label, color) = when (connection) {
-        ConnState.Running -> stringResource(R.string.conn_running) to c.green
-        ConnState.Connected -> stringResource(R.string.conn_connected) to c.green
-        ConnState.Testing -> stringResource(R.string.conn_testing) to c.amber
-        ConnState.Failed -> stringResource(R.string.conn_failed) to c.red
-        ConnState.Disconnected -> stringResource(R.string.conn_disconnected) to c.text2
-    }
+    val (label, color) = connectionStyle(connection)
     Column(Modifier.padding(vertical = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(18.dp).background(color, CircleShape))
@@ -672,7 +673,7 @@ fun ConnectionStatus(connection: ConnState, message: String) {
             Text(label, color = color, style = Fire2MqttTheme.type.statusTitle)
         }
         Spacer(Modifier.height(8.dp))
-        Text(message, color = c.text3, style = Fire2MqttTheme.type.itemBody)
+        Text(message, color = c.text3, style = Fire2MqttTheme.type.itemBody, minLines = 2)
     }
 }
 

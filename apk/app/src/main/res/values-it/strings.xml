@@ -49,7 +49,13 @@
     <string name="msg_timed_out">Timeout durante la connessione a %1$s:%2$d.</string>
     <string name="msg_bad_host">Impossibile risolvere \'%1$s\' — usa un IP della rete locale.</string>
     <string name="msg_no_host">Nessun host broker impostato — aggiungine uno prima.</string>
-    <string name="msg_failed">Connessione non riuscita: %1$s</string>
+    <string name="connecting">Connessione</string>
+    <string name="reconnecting">Riconnessione</string>
+    <string name="login_refused">Accesso negato</string>
+    <string name="broker_unreachable">Broker irraggiungibile</string>
+    <string name="msg_connecting_live">In attesa del broker.</string>
+    <string name="msg_retrying">Nuovo tentativo automatico.</string>
+    <string name="probe_result">Esito del test: %1$s</string>
     <string name="msg_publishing">Pubblicazione dello stato della Fire TV in tempo reale.</string>
     <string name="msg_service_stopped">Servizio arrestato.</string>
 

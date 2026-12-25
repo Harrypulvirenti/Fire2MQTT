@@ -14,7 +14,17 @@ import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
  */
 
 /** Live connection / service status, driving the status panel + global badge. */
-enum class ConnState { Disconnected, Testing, Connected, Failed, Running }
+enum class ConnState(val label: Int) {
+    Disconnected(R.string.conn_disconnected),
+    Testing(R.string.status_testing),
+    Connected(R.string.status_connected),
+    Failed(R.string.conn_failed),
+    Connecting(R.string.connecting),
+    Running(R.string.status_connected),
+    Reconnecting(R.string.reconnecting),
+    LoginRefused(R.string.login_refused),
+    Unreachable(R.string.broker_unreachable),
+}
 
 /**
  * Permission state. On Fire OS the app self-enables Accessibility + Notification-listener
@@ -51,13 +61,19 @@ data class SetupUiState(
     /** This device's LAN IP, shown in the one-time ADB command. */
     val adbIp: String = "",
     val isServiceRunning: Boolean = false,
+    val canRestart: Boolean = false,
+    val testing: Boolean = false,
+    val probeMessage: TextValue? = null,
     /** Opt-in current-app detection aid (off by default). */
     val detection: DetectionSettings = DetectionSettings(),
     /** False until the off-thread initial load completes; gates the launch splash. */
     val ready: Boolean = false,
 ) {
-    /** Start Service is enabled only when reachable AND both permissions are enabled. */
+    /** Only the first manual start requires a successful probe and both permissions. */
     val canStart: Boolean
-        get() = (connection == ConnState.Connected || connection == ConnState.Running) &&
-            perms.allGranted
+        get() = canRestart || (perms.allGranted &&
+            (connection == ConnState.Connected || connection == ConnState.Running))
+
+    // A broker transition must never disable the focused Stop button.
+    val serviceButtonEnabled get() = isServiceRunning || canStart
 }
