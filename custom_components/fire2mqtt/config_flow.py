@@ -18,6 +18,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -384,9 +385,12 @@ class Fire2MqttConfigFlow(ConfigFlow, domain=DOMAIN):
             if msg.payload.strip().lower() == "online":
                 online.set_result(True)
 
-        unsub = await mqtt.async_subscribe(
-            self.hass, TOPIC_STATUS.format(prefix=prefix, device_id=device_id), _on_status
-        )
+        try:
+            unsub = await mqtt.async_subscribe(
+                self.hass, TOPIC_STATUS.format(prefix=prefix, device_id=device_id), _on_status
+            )
+        except HomeAssistantError as err:  # e.g. the MQTT integration is disabled
+            return "reconfigure_not_provisioned", {"detail": str(err)}
         try:
             try:
                 await async_provision(self.hass, host, config, ADB_PORT)

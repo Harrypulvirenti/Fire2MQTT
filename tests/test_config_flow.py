@@ -736,6 +736,25 @@ async def test_reconfigure_without_ha_mqtt_broker_still_saves_and_warns(hass: Ho
     assert device.configs == []
 
 
+async def test_reconfigure_with_mqtt_disabled_still_saves_and_warns(hass: HomeAssistant):
+    """A disabled MQTT entry still yields broker defaults, but subscribing raises."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
+    entry = _reconfigure_entry(hass)
+    device = _Device()
+    device.subscribe = AsyncMock(side_effect=HomeAssistantError("MQTT is not enabled"))
+    result = await _reconfigure(hass, entry, {
+        CONF_TOPIC_PREFIX: DEFAULT_TOPIC_PREFIX,
+        CONF_CUSTOM_MQTT_USER: {CONF_BROKER_USERNAME: "tvuser", CONF_BROKER_PASSWORD: "tvpass"},
+    }, device)
+    assert result["type"] == "abort"
+    assert result["reason"] == "reconfigure_not_provisioned"
+    assert "MQTT is not enabled" in result["description_placeholders"]["detail"]
+    assert entry.data[CONF_BROKER_USERNAME] == "tvuser"
+    assert device.configs == []
+
+
 async def test_reconfigure_warns_when_app_does_not_come_back_online(hass: HomeAssistant):
     """Only a live ``online`` counts: the retained copy from before re-provisioning must not."""
     _add_mqtt_entry(hass, broker="192.168.1.50", port=1883)
