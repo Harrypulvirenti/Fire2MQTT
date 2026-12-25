@@ -1,5 +1,7 @@
 package dev.harrypulvirenti.fire2mqtt.mqtt
 
+import co.touchlab.kermit.Logger
+import com.hivemq.client.mqtt.mqtt5.Mqtt5AsyncClient
 import com.hivemq.client.mqtt.mqtt5.Mqtt5Client
 import dev.harrypulvirenti.fire2mqtt.data.SettingsRepository.MqttSettings
 import kotlinx.coroutines.CancellationException
@@ -22,7 +24,7 @@ sealed interface TestResult {
     data class TimedOut(val host: String, val port: Int) : TestResult
 
     /** Connection attempt threw an unexpected exception. */
-    data class Failed(val reason: String) : TestResult
+    data class Failed(val loginRefused: Boolean) : TestResult
 
     /** Host field is blank — nothing to probe. */
     object NoHost : TestResult
@@ -56,38 +58,38 @@ class ConnectionTester {
                 ?: return@withContext TestResult.BadHost(host)
         }
 
-        val builder = Mqtt5Client.builder()
-            .identifier("fire2mqtt_probe_${UUID.randomUUID()}")
-            .serverHost(targetHost)
-            .serverPort(port)
-
-        if (settings.useTls) builder.sslWithDefaultConfig()
-
-        if (username.isNotBlank()) {
-            val auth = builder.simpleAuth().username(username)
-            if (password.isNotBlank()) auth.password(password.toByteArray())
-            auth.applySimpleAuth()
-        }
-
-        val client = builder.buildAsync()
+        var client: Mqtt5AsyncClient? = null
         try {
+            val builder = Mqtt5Client.builder()
+                .identifier("fire2mqtt_probe_${UUID.randomUUID()}")
+                .serverHost(targetHost)
+                .serverPort(port)
+
+            if (settings.useTls) builder.sslWithDefaultConfig()
+
+            if (username.isNotBlank()) {
+                val auth = builder.simpleAuth().username(username)
+                if (password.isNotBlank()) auth.password(password.toByteArray())
+                auth.applySimpleAuth()
+            }
+
+            client = builder.buildAsync()
             // await() suspends instead of blocking the IO thread and propagates
             // coroutine cancellation to the probe.
             withTimeout(CONNECT_TIMEOUT_MS) {
                 client.connectWith().cleanStart(true).send().await()
             }
-            runCatching { client.disconnectWith().send() }
             TestResult.Connected(host, port)
         } catch (e: TimeoutCancellationException) {
-            runCatching { client.disconnectWith().send() }
             TestResult.TimedOut(host, port)
         } catch (e: CancellationException) {
             // Caller (e.g. viewModelScope) was cancelled — clean up and rethrow.
-            runCatching { client.disconnectWith().send() }
             throw e
         } catch (e: Exception) {
-            runCatching { client.disconnectWith().send() }
-            TestResult.Failed(e.cause?.message ?: e.message ?: "unknown error")
+            Logger.withTag("Fire2MQTT/ConnectionTester").w { "Probe failed: ${e.safeReason()}" }
+            TestResult.Failed(e.failureStatus() == BrokerStatus.LoginRefused)
+        } finally {
+            runCatching { client?.disconnectWith()?.send() }
         }
     }
 }

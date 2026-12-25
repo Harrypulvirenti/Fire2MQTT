@@ -46,7 +46,8 @@ data class MqttConfig(
 @Factory
 class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
 
-    private var client: Mqtt5AsyncClient? = null
+    @Volatile private var client: Mqtt5AsyncClient? = null
+    internal var onStatus: (BrokerStatus) -> Unit = {}
     private var onConnected: (() -> Unit)? = null
     /** Set by [disconnect]: from then on this client must not (re)connect. */
     @Volatile private var closed = false
@@ -61,6 +62,11 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
     // broker. The lock is held only across an in-memory cache write and a
     // HiveMQ send() enqueue, both sub-ms.
     private val retainedLock = ReentrantLock()
+
+    // A failed attempt can still deliver callbacks after the next client has been built.
+    @Synchronized private fun report(source: Mqtt5AsyncClient?, status: BrokerStatus) {
+        if (!closed && client === source) onStatus(status)
+    }
 
     fun setOnConnected(callback: () -> Unit) {
         onConnected = callback
@@ -85,13 +91,24 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
                     connectedOnce.set(true)
                     // A reconnect already scheduled when disconnect() was called can't be
                     // cancelled, so drop its connection instead.
-                    if (closed) newClient?.disconnect() else onConnected?.invoke()
+                    if (closed || client !== newClient) newClient?.disconnect() else {
+                        report(newClient, BrokerStatus.Publishing)
+                        onConnected?.invoke()
+                    }
                 }
                 .addDisconnectedListener { ctx ->
                     val reconnect = connectedOnce.get() && !closed
                     if (!reconnect) ctx.reconnector.reconnect(false)
+                    if (reconnect) {
+                        val status = when {
+                            ctx.cause.failureStatus() == BrokerStatus.LoginRefused -> BrokerStatus.LoginRefused
+                            ctx.reconnector.attempts == 0 -> BrokerStatus.Reconnecting
+                            else -> BrokerStatus.Unreachable
+                        }
+                        report(newClient, status)
+                    }
                     logger.w {
-                        "Disconnected from broker: ${ctx.cause.message}" +
+                        "Disconnected from broker: ${ctx.cause.safeReason()}" +
                             if (reconnect) "; auto-reconnect armed" else ""
                     }
                 }
@@ -117,7 +134,7 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
             }
 
             newClient = builder.buildAsync()
-            client = newClient
+            synchronized(this) { client = newClient }
             registerIncomingPublishCallback(newClient)
             newClient.connectWith()
                 .cleanStart(false)
@@ -132,10 +149,11 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
                     ?.send()
                     ?.get()
             }
-            if (client === newClient) {
-                client = null
+            synchronized(this) {
+                report(newClient, e.failureStatus())
+                if (client === newClient) client = null
             }
-            logger.e(e) { "Connection failed: ${e.message}" }
+            logger.e { "Connection failed: ${e.safeReason()}" }
             false
         }
     }
@@ -146,7 +164,7 @@ class Fire2MqttClient(@InjectedParam private val config: MqttConfig) {
      * "online" would stay on the status topic of a stopped app or a prefix no longer in use.
      */
     fun disconnect() {
-        closed = true
+        synchronized(this) { closed = true }
         client?.disconnectWith()
             ?.reasonCode(Mqtt5DisconnectReasonCode.DISCONNECT_WITH_WILL_MESSAGE)
             ?.sessionExpiryInterval(0)

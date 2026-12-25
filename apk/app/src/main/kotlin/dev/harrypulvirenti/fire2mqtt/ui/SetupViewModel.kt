@@ -9,6 +9,8 @@ import dev.harrypulvirenti.fire2mqtt.data.DetectionSettings
 import dev.harrypulvirenti.fire2mqtt.data.PermissionChecker
 import dev.harrypulvirenti.fire2mqtt.data.ProvisioningConfig
 import dev.harrypulvirenti.fire2mqtt.data.SettingsRepository
+import dev.harrypulvirenti.fire2mqtt.mqtt.BrokerStatus
+import dev.harrypulvirenti.fire2mqtt.service.BrokerSession
 import dev.harrypulvirenti.fire2mqtt.mqtt.ConnectionTester
 import dev.harrypulvirenti.fire2mqtt.mqtt.TestResult
 import dev.harrypulvirenti.fire2mqtt.service.Fire2MqttService
@@ -19,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.android.annotation.KoinViewModel
@@ -43,6 +46,7 @@ class SetupViewModel(
      * first load can't resolve last and clobber the pushed broker config back to the defaults.
      */
     private val initialLoad: Job
+    private var probe: Job? = null
 
     init {
         // Seed an empty (ready = false) state, then populate off the main thread. The
@@ -54,7 +58,8 @@ class SetupViewModel(
             val s = repository.load() // DataStore reads on its own IO executor
             val detection = repository.detectionSettings.first()
             val snap = permSnapshot()
-            _state.value = _state.value.copy(
+            val current = _state.value
+            _state.value = current.copy(
                 host        = s.host,
                 port        = s.port,
                 username    = s.username,
@@ -63,38 +68,55 @@ class SetupViewModel(
                 deviceId    = s.deviceId,
                 topicPrefix = s.topicPrefix,
                 detection   = detection,
-                connection  = ConnState.Disconnected,
-                connectionMessage = if (s.host.isBlank()) TextValue.TextResource(R.string.msg_no_broker)
-                                    else TextValue.TextResource(R.string.msg_not_tested),
+                // A service stop can arrive while the initial settings read is suspended.
+                connectionMessage = if (current.canRestart) current.connectionMessage
+                    else TextValue.TextResource(if (s.host.isBlank()) R.string.msg_no_broker else R.string.msg_not_tested),
                 ready       = true,
             ).withPerms(snap)
-                // Re-assert live service state in case the collector below ran first
-                // (the copy above resets connection to Disconnected).
-                .applyServiceRunning(Fire2MqttService.running.value)
+                .withBroker(BrokerSession.status.value)
         }
-        // Mirror the service's actual lifecycle instead of setting flags optimistically:
-        // this also catches the service stopping itself (blank host, fatal MQTT error).
         viewModelScope.launch {
-            Fire2MqttService.running.collect { running ->
-                _state.value = _state.value.applyServiceRunning(running)
+            BrokerSession.status.collect { status ->
+                if (_state.value.isServiceRunning != (status != BrokerStatus.Stopped)) probe?.cancel()
+                _state.value = _state.value.withBroker(status)
             }
         }
     }
 
-    private fun SetupUiState.applyServiceRunning(running: Boolean): SetupUiState = when {
-        running -> copy(
-            isServiceRunning  = true,
-            connection        = ConnState.Running,
-            connectionMessage = TextValue.TextResource(R.string.msg_publishing),
+    private fun SetupUiState.withBroker(status: BrokerStatus): SetupUiState {
+        val (state, message) = when (status) {
+            BrokerStatus.Stopped -> {
+                if (!isServiceRunning) return this
+                ConnState.Disconnected to R.string.msg_service_stopped
+            }
+            BrokerStatus.Connecting -> ConnState.Connecting to R.string.msg_connecting_live
+            BrokerStatus.Publishing -> ConnState.Running to R.string.msg_publishing
+            BrokerStatus.Reconnecting -> ConnState.Reconnecting to R.string.msg_retrying
+            BrokerStatus.LoginRefused -> ConnState.LoginRefused to R.string.msg_retrying
+            BrokerStatus.Unreachable -> ConnState.Unreachable to R.string.msg_retrying
+        }
+        val running = status != BrokerStatus.Stopped
+        return copy(
+            isServiceRunning = running,
+            connection = state,
+            connectionMessage = TextValue.TextResource(message),
+            canRestart = !running,
+            testing = testing && running && isServiceRunning,
+            probeMessage = null,
         )
-        // Falling edge: the service was running and is now gone. The broker was
-        // reachable while it ran, so fall back to Connected (matches pre-flow behavior).
-        isServiceRunning -> copy(
-            isServiceRunning  = false,
-            connection        = ConnState.Connected,
-            connectionMessage = TextValue.TextResource(R.string.msg_service_stopped),
-        )
-        else -> this
+    }
+
+    private fun SetupUiState.settingsChanged(): SetupUiState {
+        probe?.cancel()
+        return copy(
+            testing = false,
+            probeMessage = null,
+            canRestart = false,
+            connection = ConnState.Disconnected,
+            connectionMessage = TextValue.TextResource(
+                if (host.isBlank()) R.string.msg_no_broker else R.string.msg_not_tested
+            ),
+        ).withBroker(BrokerSession.status.value)
     }
 
     // -------------------------------------------------------------------------
@@ -105,28 +127,23 @@ class SetupViewModel(
 
     fun updateHost(value: String) {
         viewModelScope.launch { repository.setHost(value) }
-        _state.value = _state.value.copy(
-            host = value,
-            connection = ConnState.Disconnected,
-            connectionMessage = if (value.isBlank()) TextValue.TextResource(R.string.msg_no_broker)
-                                else TextValue.TextResource(R.string.msg_not_tested),
-        )
+        _state.value = _state.value.copy(host = value).settingsChanged()
     }
 
     fun updatePort(value: Int) {
         val clamped = value.coerceIn(1, 65535)
         viewModelScope.launch { repository.setPort(clamped) }
-        _state.value = _state.value.copy(port = clamped)
+        _state.value = _state.value.copy(port = clamped).settingsChanged()
     }
 
     fun updateUsername(value: String) {
         viewModelScope.launch { repository.setUsername(value) }
-        _state.value = _state.value.copy(username = value)
+        _state.value = _state.value.copy(username = value).settingsChanged()
     }
 
     fun updatePassword(value: String) {
         viewModelScope.launch { repository.setPassword(value) }
-        _state.value = _state.value.copy(password = value)
+        _state.value = _state.value.copy(password = value).settingsChanged()
     }
 
     fun updateDeviceId(value: String) {
@@ -169,15 +186,7 @@ class SetupViewModel(
             repository.setUseTls(value)
             if (newPort != current.port) repository.setPort(newPort)
         }
-        _state.value = current.copy(
-            useTls = value,
-            port = newPort,
-            // Toggling transport invalidates any prior probe result.
-            connection = ConnState.Disconnected,
-            connectionMessage = if (current.host.isBlank())
-                TextValue.TextResource(R.string.msg_no_broker)
-            else TextValue.TextResource(R.string.msg_not_tested),
-        )
+        _state.value = current.copy(useTls = value, port = newPort).settingsChanged()
     }
 
     /**
@@ -201,11 +210,7 @@ class SetupViewModel(
                 useTls      = s.useTls,
                 deviceId    = s.deviceId,
                 topicPrefix = s.topicPrefix,
-                connection  = ConnState.Disconnected,
-                connectionMessage = if (s.host.isBlank())
-                    TextValue.TextResource(R.string.msg_no_broker)
-                else TextValue.TextResource(R.string.msg_not_tested),
-            )
+            ).settingsChanged()
             // A provisioned device should come online unattended — start the service as soon as
             // we have a broker host, instead of waiting for an on-TV Test → Start. The service's
             // own connect/retry loop handles reachability.
@@ -219,41 +224,44 @@ class SetupViewModel(
 
     fun testConnection() {
         val current = _state.value
+        if (current.testing) return
         if (current.host.isBlank()) {
-            _state.value = current.copy(
-                connection        = ConnState.Failed,
-                connectionMessage = TextValue.TextResource(R.string.msg_no_host),
-            )
+            showProbe(TestResult.NoHost)
             return
         }
-
-        _state.value = current.copy(
-            connection        = ConnState.Testing,
+        _state.value = if (current.isServiceRunning) current.copy(testing = true, probeMessage = null)
+        else current.copy(
+            testing = true,
+            canRestart = false,
+            connection = ConnState.Testing,
             connectionMessage = TextValue.TextResource(R.string.msg_connecting, listOf(current.host, current.port)),
         )
-
-        viewModelScope.launch {
-            val settings = repository.load()
-            val result = connectionTester.test(settings)
-            _state.value = _state.value.copy(
-                connection        = when (result) {
-                    is TestResult.Connected -> ConnState.Connected
-                    else                   -> ConnState.Failed
-                },
-                connectionMessage = when (result) {
-                    is TestResult.Connected ->
-                        TextValue.TextResource(R.string.msg_connected, listOf(result.host, result.port))
-                    is TestResult.TimedOut  ->
-                        TextValue.TextResource(R.string.msg_timed_out, listOf(result.host, result.port))
-                    is TestResult.BadHost   ->
-                        TextValue.TextResource(R.string.msg_bad_host, listOf(result.host))
-                    is TestResult.NoHost    ->
-                        TextValue.TextResource(R.string.msg_no_host)
-                    is TestResult.Failed    ->
-                        TextValue.TextResource(R.string.msg_failed, listOf(result.reason))
-                },
-            )
+        probe = viewModelScope.launch {
+            val result = connectionTester.test(repository.load())
+            if (isActive) showProbe(result)
         }
+    }
+
+    private fun showProbe(result: TestResult) {
+        val message = when (result) {
+            is TestResult.Connected ->
+                TextValue.TextResource(R.string.msg_connected, listOf(result.host, result.port))
+            is TestResult.TimedOut  ->
+                TextValue.TextResource(R.string.msg_timed_out, listOf(result.host, result.port))
+            is TestResult.BadHost   ->
+                TextValue.TextResource(R.string.msg_bad_host, listOf(result.host))
+            is TestResult.NoHost    ->
+                TextValue.TextResource(R.string.msg_no_host)
+            is TestResult.Failed ->
+                TextValue.TextResource(if (result.loginRefused) R.string.login_refused else R.string.broker_unreachable)
+        }
+        val current = _state.value
+        _state.value = if (current.isServiceRunning) current.copy(testing = false, probeMessage = message)
+        else current.copy(
+            testing = false,
+            connection = if (result is TestResult.Connected) ConnState.Connected else ConnState.Failed,
+            connectionMessage = message,
+        )
     }
 
     fun startService() {
@@ -263,20 +271,20 @@ class SetupViewModel(
 
     /**
      * Starts the foreground service without the [SetupUiState.canStart] UI gate (which requires a
-     * prior successful Test Connection). Provisioning uses this so a device configured from Home
+     * prior successful Test Connection or a restart). Provisioning uses this so a device configured from Home
      * Assistant comes online unattended — the service runs its own connect/retry loop, so no
      * on-TV "Test → Start" step is needed.
      */
     private fun launchService() {
         // ContextCompat handles the API < 26 path (plain startService) — minSdk is 25.
-        // UI state follows via the Fire2MqttService.running collector in init.
+        // UI state follows via the BrokerSession.status collector in init.
         androidx.core.content.ContextCompat.startForegroundService(
             app, Intent(app, Fire2MqttService::class.java),
         )
     }
 
     fun stopService() {
-        // UI state follows via the Fire2MqttService.running collector in init.
+        // UI state follows via the BrokerSession.status collector in init.
         app.stopService(Intent(app, Fire2MqttService::class.java))
     }
 

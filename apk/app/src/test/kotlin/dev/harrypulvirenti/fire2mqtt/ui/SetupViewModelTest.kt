@@ -10,7 +10,8 @@ import dev.harrypulvirenti.fire2mqtt.data.SettingsRepository
 import dev.harrypulvirenti.fire2mqtt.data.SettingsRepository.MqttSettings
 import dev.harrypulvirenti.fire2mqtt.mqtt.ConnectionTester
 import dev.harrypulvirenti.fire2mqtt.mqtt.TestResult
-import dev.harrypulvirenti.fire2mqtt.service.Fire2MqttService
+import dev.harrypulvirenti.fire2mqtt.service.BrokerSession
+import dev.harrypulvirenti.fire2mqtt.mqtt.BrokerStatus
 import io.mockk.Called
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -71,7 +72,7 @@ class SetupViewModelTest {
 
     @AfterEach
     fun tearDown() {
-        Fire2MqttService._running.value = false
+        BrokerSession.stop()
         Dispatchers.resetMain()
         unmockkAll()
     }
@@ -349,14 +350,14 @@ class SetupViewModelTest {
     }
 
     @Test fun `testConnection error maps to Failed with reason`() = runTest(dispatcher) {
-        coEvery { connectionTester.test(any()) } returns TestResult.Failed("connection refused")
+        coEvery { connectionTester.test(any()) } returns TestResult.Failed(loginRefused = true)
         val vm = vm()
         advanceUntilIdle()
         vm.testConnection()
         advanceUntilIdle()
         assertEquals(ConnState.Failed, vm.state.value.connection)
         assertEquals(
-            TextValue.TextResource(R.string.msg_failed, listOf("connection refused")),
+            TextValue.TextResource(R.string.login_refused),
             vm.state.value.connectionMessage,
         )
     }
@@ -375,27 +376,172 @@ class SetupViewModelTest {
 
     // --- service state ---
 
+    @Test fun provisioningWhileRunningPreservesLiveStatus() = runTest(dispatcher) {
+        val vm = vm()
+        advanceUntilIdle()
+        BrokerSession.start().report(BrokerStatus.Publishing)
+        advanceUntilIdle()
+        coEvery { repository.load() } returns SETTINGS.copy(host = "10.0.0.9")
+        vm.applyProvisioning(ProvisioningConfig(host = "10.0.0.9"))
+        advanceUntilIdle()
+        assertEquals("10.0.0.9", vm.state.value.host)
+        assertEquals(ConnState.Running, vm.state.value.connection)
+        assertEquals(TextValue.TextResource(R.string.msg_publishing), vm.state.value.connectionMessage)
+    }
+
+    @Test fun staleClientCallbacksAreIgnored() {
+        val old = BrokerSession.start()
+        val active = BrokerSession.start()
+        active.report(BrokerStatus.Publishing)
+        old.report(BrokerStatus.LoginRefused)
+        assertEquals(BrokerStatus.Publishing, BrokerSession.status.value)
+        BrokerSession.stop()
+        active.report(BrokerStatus.Publishing)
+        assertEquals(BrokerStatus.Stopped, BrokerSession.status.value)
+    }
+
+    @Test fun invalidSettingsStopConnecting() = runTest(dispatcher) {
+        val vm = vm()
+        advanceUntilIdle()
+        for (host in listOf("", "203.0.113.1")) {
+            val session = BrokerSession.start()
+            advanceUntilIdle()
+            assertEquals(null, session.targetHost(host, false))
+            advanceUntilIdle()
+            assertFalse(vm.state.value.isServiceRunning)
+            assertEquals(ConnState.Disconnected, vm.state.value.connection)
+            assertEquals(TextValue.TextResource(R.string.msg_service_stopped), vm.state.value.connectionMessage)
+        }
+    }
+
+    @Test fun lateTestCannotReplaceNewSettings() = runTest(dispatcher) {
+        val pending = CompletableDeferred<TestResult>()
+        coEvery { connectionTester.test(any()) } coAnswers { pending.await() }
+        val vm = vm()
+        advanceUntilIdle()
+        vm.testConnection()
+        advanceUntilIdle()
+        BrokerSession.start().report(BrokerStatus.LoginRefused)
+        vm.applyProvisioning(ProvisioningConfig(host = SETTINGS.host))
+        advanceUntilIdle()
+        pending.complete(TestResult.Connected(SETTINGS.host, SETTINGS.port))
+        advanceUntilIdle()
+        assertTrue(vm.state.value.isServiceRunning)
+        assertEquals(ConnState.LoginRefused, vm.state.value.connection)
+        assertEquals(null, vm.state.value.probeMessage)
+
+        vm.applyProvisioning(ProvisioningConfig(host = SETTINGS.host, password = "corrected"))
+        advanceUntilIdle()
+        val replacement = BrokerSession.start()
+        advanceUntilIdle()
+        assertEquals(ConnState.Connecting, vm.state.value.connection)
+        replacement.report(BrokerStatus.Publishing)
+        advanceUntilIdle()
+        assertEquals(ConnState.Running, vm.state.value.connection)
+    }
+
+    @Test fun stopDuringInitialLoadSurvivesSettingsRead() = runTest(dispatcher) {
+        val pending = CompletableDeferred<MqttSettings>()
+        coEvery { repository.load() } coAnswers { pending.await() }
+        BrokerSession.start()
+        val vm = vm()
+        advanceUntilIdle()
+        BrokerSession.stop()
+        advanceUntilIdle()
+        pending.complete(SETTINGS)
+        advanceUntilIdle()
+        assertEquals(TextValue.TextResource(R.string.msg_service_stopped), vm.state.value.connectionMessage)
+        assertTrue(vm.state.value.canStart)
+    }
+
+    @Test fun badgeAndPanelShareLabelAndServiceButtonStaysEnabled() = runTest(dispatcher) {
+        val vm = vm()
+        advanceUntilIdle()
+        val session = BrokerSession.start()
+        for ((status, label) in listOf(
+            BrokerStatus.Connecting to R.string.connecting,
+            BrokerStatus.LoginRefused to R.string.login_refused,
+            BrokerStatus.Publishing to R.string.status_connected,
+            BrokerStatus.Reconnecting to R.string.reconnecting,
+            BrokerStatus.Unreachable to R.string.broker_unreachable,
+            BrokerStatus.Publishing to R.string.status_connected,
+        )) {
+            session.report(status)
+            advanceUntilIdle()
+            assertTrue(vm.state.value.serviceButtonEnabled)
+            assertEquals(label, vm.state.value.connection.label)
+        }
+    }
+
+    @Test fun restartWithoutPermissionsKeepsServiceButtonEnabled() = runTest(dispatcher) {
+        every { permissionChecker.hasNotification() } returns false
+        coEvery { connectionTester.test(any()) } returns TestResult.Connected(SETTINGS.host, SETTINGS.port)
+        val vm = vm()
+        advanceUntilIdle()
+        vm.testConnection()
+        advanceUntilIdle()
+        assertEquals(ConnState.Connected, vm.state.value.connection)
+        assertFalse(vm.state.value.canStart)
+
+        BrokerSession.start().report(BrokerStatus.Publishing)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.serviceButtonEnabled)
+        BrokerSession.stop()
+        advanceUntilIdle()
+        assertFalse(vm.state.value.perms.allGranted)
+        assertTrue(vm.state.value.canStart)
+        assertTrue(vm.state.value.serviceButtonEnabled)
+    }
+
+    @Test fun serviceStartShowsConnectingUntilAccepted() = runTest(dispatcher) {
+        val vm = vm()
+        advanceUntilIdle()
+        BrokerSession.start()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.isServiceRunning)
+        assertEquals(ConnState.Connecting, vm.state.value.connection)
+    }
+
+    @Test fun manualTestCannotOverwriteLiveStatus() = runTest(dispatcher) {
+        val session = BrokerSession.start()
+        session.report(BrokerStatus.Publishing)
+        coEvery { connectionTester.test(any()) } returns TestResult.TimedOut(SETTINGS.host, SETTINGS.port)
+        val vm = vm()
+        advanceUntilIdle()
+        vm.testConnection()
+        assertTrue(vm.state.value.testing)
+        assertEquals(ConnState.Running, vm.state.value.connection)
+        advanceUntilIdle()
+        assertEquals(ConnState.Running, vm.state.value.connection)
+        assertEquals(TextValue.TextResource(R.string.msg_timed_out, listOf(SETTINGS.host, SETTINGS.port)),
+            vm.state.value.probeMessage)
+        session.report(BrokerStatus.Reconnecting)
+        advanceUntilIdle()
+        assertEquals(null, vm.state.value.probeMessage)
+    }
+
     @Test fun `service running flow drives connection state both ways`() = runTest(dispatcher) {
         val vm = vm()
         advanceUntilIdle()
 
-        Fire2MqttService._running.value = true
+        BrokerSession.start().report(BrokerStatus.Publishing)
         advanceUntilIdle()
         var s = vm.state.value
         assertTrue(s.isServiceRunning)
         assertEquals(ConnState.Running, s.connection)
         assertEquals(TextValue.TextResource(R.string.msg_publishing), s.connectionMessage)
 
-        Fire2MqttService._running.value = false
+        BrokerSession.stop()
         advanceUntilIdle()
         s = vm.state.value
         assertFalse(s.isServiceRunning)
-        assertEquals(ConnState.Connected, s.connection)
+        assertTrue(s.canStart)
+        assertEquals(ConnState.Disconnected, s.connection)
         assertEquals(TextValue.TextResource(R.string.msg_service_stopped), s.connectionMessage)
     }
 
     @Test fun `service already running at startup survives the initial load`() = runTest(dispatcher) {
-        Fire2MqttService._running.value = true
+        BrokerSession.start().report(BrokerStatus.Publishing)
         val vm = vm()
         advanceUntilIdle()
         assertTrue(vm.state.value.isServiceRunning)

@@ -17,7 +17,6 @@ import dev.harrypulvirenti.fire2mqtt.media.AudioPlaybackWatcher
 import dev.harrypulvirenti.fire2mqtt.media.MediaSessionWatcher
 import dev.harrypulvirenti.fire2mqtt.media.PlaybackStateMapper
 import dev.harrypulvirenti.fire2mqtt.mqtt.AppPayload
-import dev.harrypulvirenti.fire2mqtt.mqtt.BrokerHostValidator
 import dev.harrypulvirenti.fire2mqtt.mqtt.DevicePayload
 import dev.harrypulvirenti.fire2mqtt.mqtt.Fire2MqttClient
 import dev.harrypulvirenti.fire2mqtt.mqtt.InstalledAppsPayload
@@ -34,8 +33,6 @@ import dev.harrypulvirenti.fire2mqtt.system.VolumeWatcher
 import dev.harrypulvirenti.fire2mqtt.data.SettingsRepository
 import dev.harrypulvirenti.fire2mqtt.ui.MainActivity
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.serialization.encodeToString
@@ -52,44 +49,18 @@ class Fire2MqttService : Service() {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val settings: SettingsRepository by inject()
-    private var mqttClient: Fire2MqttClient? = null
-    private var commandRouter: CommandRouter? = null
-    private var pipelineJob: Job? = null
-
-    companion object {
-        // internal (not private) so SetupViewModelTest can drive the flow;
-        // production writes happen only in onStartCommand/onDestroy below.
-        internal val _running = MutableStateFlow(false)
-
-        /**
-         * Whether the foreground service is started, as an observable stream.
-         * SetupViewModel collects this so the dashboard reflects reality even when
-         * the service stops itself (blank host, fatal MQTT error) — no optimistic
-         * UI flags.
-         */
-        val running: StateFlow<Boolean> = _running
-    }
+    private val pipeline = PipelineHandover(scope)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, buildNotification())
-        _running.value = true
+        val session = BrokerSession.start()
         // If WRITE_SECURE_SETTINGS is held, self-enable accessibility + notification-listener
         // access so the watchers (key injection, media sessions, foreground app) work.
         SecureSettingsManager.ensureAllEnabled(this)
         logCapabilities()
-        val previousPipeline = pipelineJob
-        pipelineJob = scope.launch {
-            if (previousPipeline?.isActive == true) {
-                logger.d { "Pipeline already running — restarting with latest settings" }
-                previousPipeline.cancelAndJoin()
-                mqttClient?.disconnect()
-                mqttClient = null
-                commandRouter = null
-            }
-            startPipeline()
-        }
+        pipeline.start { startPipeline(session, startId) }
         return START_STICKY
     }
 
@@ -126,15 +97,16 @@ class Fire2MqttService : Service() {
     }
 
     override fun onDestroy() {
-        _running.value = false
+        BrokerSession.stop()
         scope.cancel()
-        pipelineJob = null
-        mqttClient?.disconnect()
+        pipeline.destroy()
         super.onDestroy()
     }
 
-    private suspend fun startPipeline() {
+    private suspend fun startPipeline(session: BrokerSession, startId: Int) {
+        val context = currentCoroutineContext()
         val s = settings.load()
+        context.ensureActive()
         val host = s.host
         val port = s.port
         val username = s.username.ifBlank { null }
@@ -142,30 +114,15 @@ class Fire2MqttService : Service() {
         val deviceId = s.deviceId
         val prefix = s.topicPrefix
 
-        if (host.isBlank()) {
-            logger.e { "Broker host not configured — stopping service" }
-            stopSelf()
-            return
-        }
-
-        // Cleartext: resolve and pin to a validated private IP literal so HiveMQ's
-        // auto-reconnect can't drift to a different (potentially public) DNS answer and leak
-        // credentials. TLS: keep the original hostname (encrypted + needed for cert hostname
-        // verification) and allow any host. Mirrors ConnectionTester.
-        val targetHost = if (s.useTls) {
-            host
-        } else {
-            val resolved = BrokerHostValidator.resolveToPrivateAddress(host)
-            if (resolved == null) {
-                logger.e {
-                    "Broker host '$host' did not resolve to a private/LAN address (or " +
-                        "had a public candidate among its answers) — refusing to connect " +
-                        "over cleartext. Use TLS, or configure an RFC1918/loopback/link-local broker."
-                }
-                stopSelf()
-                return
+        val targetHost = session.targetHost(host, s.useTls)
+        context.ensureActive()
+        if (targetHost == null) {
+            logger.e {
+                if (host.isBlank()) "Broker host not configured — stopping service"
+                else "No private broker address — refusing cleartext connection. Use TLS or a LAN address."
             }
-            resolved
+            stopSelf(startId)
+            return
         }
 
         val config = MqttConfig(
@@ -180,8 +137,8 @@ class Fire2MqttService : Service() {
             deviceId = deviceId,
         )
 
-        val client = get<Fire2MqttClient> { parametersOf(config) }
-        mqttClient = client
+        val client = pipeline.createClient { get<Fire2MqttClient> { parametersOf(config) } }
+        client.onStatus = session::report
 
         // Pre-seed the retained-state cache before connecting. These publishes
         // no-op the network send (client not built yet) but populate the cache
@@ -209,6 +166,7 @@ class Fire2MqttService : Service() {
         // status + device even when the broker lost session state.
         // MQTT 5 SUBSCRIBE is idempotent, so re-issuing is safe.
         client.setOnConnected {
+            if (!context.isActive) return@setOnConnected
             client.republishRetained()
             client.subscribe(
                 TopicSchema.cmdLaunch(prefix, deviceId),
@@ -222,25 +180,25 @@ class Fire2MqttService : Service() {
         // Initial connect with exponential backoff. HiveMQ's auto-reconnect only
         // engages after the first successful CONNACK, so we own retries until then.
         var backoffMs = 2_000L
-        while (!client.connect()) {
+        while (true) {
+            context.ensureActive()
+            if (client.connect()) break
             logger.w { "Initial broker connect failed — retrying in ${backoffMs}ms" }
             delay(backoffMs)
             backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
         }
 
-        commandRouter = get<CommandRouter> { parametersOf(prefix, deviceId) }
+        context.ensureActive()
+        val commandRouter = get<CommandRouter> { parametersOf(prefix, deviceId) }
         val mediaWatcher = get<MediaSessionWatcher>()
         val audioWatcher = get<AudioPlaybackWatcher>()
 
-        // All long-lived collectors run as children of pipelineJob via coroutineScope.
-        // coroutineScope suspends until every child completes; the flows are infinite
-        // so pipelineJob stays active for the pipeline's lifetime, and the
-        // duplicate-start guard in onStartCommand actually holds.
+        // Keep ownership until all watchers have finished cancelling.
         coroutineScope {
             // Route incoming commands
             launch {
                 client.incomingMessages().collect { (topic, payload) ->
-                    commandRouter?.route(topic, payload)
+                    commandRouter.route(topic, payload)
                 }
             }
 
