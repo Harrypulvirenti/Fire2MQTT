@@ -23,6 +23,8 @@ CONF_USE_TLS = "use_tls"
 # username/password are kept in the entry data (under the two keys above) and re-sent on every
 # re-provision instead of Home Assistant's own MQTT login.
 CONF_CUSTOM_MQTT_USER = "custom_mqtt_user"
+# Pairing key for the Fire TV network remote, kept in the entry data once the user has paired.
+CONF_REMOTE_TOKEN = "remote_token"
 
 DEFAULT_BROKER_PORT = 1883
 DEFAULT_BROKER_PORT_TLS = 8883

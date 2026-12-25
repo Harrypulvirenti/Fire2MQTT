@@ -9,10 +9,12 @@ from typing import Any
 from homeassistant.components import mqtt
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
+    CONF_REMOTE_TOKEN,
     DOMAIN,
     TOPIC_STATE_APP,
     TOPIC_STATE_APPS,
@@ -28,6 +30,7 @@ from .const import (
     TOPIC_CMD_VOLUME,
 )
 from .mqtt_bus import MqttBus
+from .network_remote import FireTvNetworkRemote, NetworkRemoteAuthError, NetworkRemoteUnreachable
 from .schema import (
     AppPayload,
     DevicePayload,
@@ -38,6 +41,23 @@ from .schema import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Android key names → Fire TV network remote actions. Only these keys can be sent over the
+# network remote; anything else still goes through the APK over MQTT.
+_NETWORK_REMOTE_ACTIONS = {
+    "DPAD_UP": "dpad_up",
+    "DPAD_DOWN": "dpad_down",
+    "DPAD_LEFT": "dpad_left",
+    "DPAD_RIGHT": "dpad_right",
+    "DPAD_CENTER": "select",
+    "HOME": "home",
+    "BACK": "back",
+    "MENU": "menu",
+}
+
+# Keys the app can press itself on every Fire OS version we support except 6.7 BACK; for the
+# others falling back would silently do nothing on older Fire OS.
+_MQTT_FALLBACK_KEYS = frozenset({"HOME", "BACK"})
 
 
 @dataclass
@@ -115,7 +135,46 @@ class Fire2MqttCoordinator(DataUpdateCoordinator[Fire2MqttData]):
         await self._bus.publish(TOPIC_CMD_LAUNCH, package_or_key)
 
     async def async_send_key(self, key_name: str) -> None:
-        await self._bus.publish(TOPIC_CMD_KEY, key_name)
+        """Press a key: over the network remote once paired, over MQTT otherwise."""
+        action = _NETWORK_REMOTE_ACTIONS.get(key_name)
+        token = self.config_entry.data.get(CONF_REMOTE_TOKEN)
+        if action is None or not token:
+            await self._bus.publish(TOPIC_CMD_KEY, key_name)
+            return
+
+        host = self.data.device_info.get("ip")
+        if not host:
+            await self._async_send_key_fallback(
+                key_name,
+                "The Fire TV has not reported its IP address yet, "
+                "so the paired remote cannot be used.",
+            )
+            return
+
+        remote = FireTvNetworkRemote(self.hass, host, token)
+        try:
+            await remote.async_send_action(action)
+        except NetworkRemoteUnreachable:
+            # The key was certainly not pressed, so the APK can still try.
+            await self._async_send_key_fallback(
+                key_name,
+                "The Fire TV did not answer. Check that it is powered on and on the network.",
+            )
+        except NetworkRemoteAuthError:
+            await self._async_send_key_fallback(
+                key_name,
+                "The Fire TV no longer accepts this pairing. Pair the remote again from Configure.",
+            )
+        # Any other NetworkRemoteError may have reached the TV: pressing it again could send the
+        # key twice, so it propagates without an MQTT fallback.
+
+    async def _async_send_key_fallback(self, key_name: str, reason: str) -> None:
+        """Fall back to MQTT for the keys the app can press on its own, or raise why not."""
+        if key_name in _MQTT_FALLBACK_KEYS:
+            _LOGGER.warning("Falling back to MQTT for %s: %s", key_name, reason)
+            await self._bus.publish(TOPIC_CMD_KEY, key_name)
+            return
+        raise HomeAssistantError(reason)
 
     async def async_media_command(self, action: str) -> None:
         await self._bus.publish(TOPIC_CMD_MEDIA, action)
