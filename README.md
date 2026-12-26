@@ -244,6 +244,10 @@ data:
     - DPAD_CENTER
 ```
 
+If Home Assistant is on a different network or VLAN than the TV, allow TCP ports **8009** (wakes the
+remote service) and **8080** (pairing and keys) from Home Assistant to the TV. Otherwise pairing fails
+with "The Fire TV did not answer".
+
 After the TV has been idle, the first key can take a few seconds: its remote service is woken first.
 If the TV certainly did not get the key, Home and Back go through the app instead (Back needs the
 accessibility service, so not on Fire OS 6.7); the other keys show an error. If it is unclear whether
